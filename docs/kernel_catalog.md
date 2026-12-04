@@ -54,12 +54,16 @@ implementation.
 ```python
 from flash_rt import flash_rt_kernels as fvk       # 87 kernels, always built (pybind, PyTorch)
 from flash_rt import flash_rt_fa2     as fa2       # 2 entries, RTX only (SM80/86/89/120)
+from flash_rt import flash_rt_lawam   as lk        # 41 entries, opt-in (FLASHRT_ENABLE_LAWAM, SM120)
 # JAX side (training + inference): consumed via ctypes + jax.ffi
 #   <repo>/flash_rt/flash_rt_jax_ffi.so             # 2 XLA FFI handlers, optional
 ```
 
 `flash_rt_fa2` is skipped on Thor SM110 (Thor uses `fvk.attention_qkv_fp16`
 cuBLAS-decomposed attention — hand-tuned for Thor's unified LPDDR).
+`flash_rt_lawam` is the opt-in LaWAM (LeRobot) module built by
+`-DFLASHRT_ENABLE_LAWAM=ON` on SM120; its entries are grouped by pipeline
+stage in [LaWAM on RTX SM120](lawam_rtx.md).
 `flash_rt_jax_ffi.so` is built only when JAX + the XLA FFI header are
 importable at configure time; it carries **zero new compute kernels**
 — each handler delegates to an existing entry in `flash_rt_kernels`
@@ -243,7 +247,95 @@ the same one); see
 [`training/jax/README.md` § Per-shape FP8 forward microbench](../training/jax/README.md)
 for measured numbers on RTX 5090 SM120.
 
+## 12. SM120 small-row NVFP4 and fused prefill families (`GPU_ARCH=120/121`)
+
+Built into `flash_rt_kernels` on SM120 builds only; the bindings are compiled
+under the same gate, so other architectures do not expose them and the
+frontends keep their FP8 paths there.
+
+| Group | Symbols | What it is |
+|---|---|---|
+| Skinny W4A4 GEMM | `nvfp4_skinny_gemm`, `nvfp4_skinny_gemm_bf16_act`, `nvfp4_skinny_pack_weight`, `nvfp4_skinny_quantize_weight`, `nvfp4_skinny_config_*` | `mma.sync` block-scaled e2m1 GEMM for <= 48 rows per CTA (action decoders, DiT heads); weights prefetched into registers before the programmatic-dependent-launch wait; FP32 K-split partials |
+| Skinny consumers | `nvfp4_skinny_layer_norm`, `nvfp4_skinny_sum_bias_residual_norm`, `nvfp4_skinny_sum_bias_gelu`, `nvfp4_skinny_partials_attention` | Sum the partials and run the next step (bias, residual, LayerNorm / AdaLN, GELU, attention) while emitting the next NVFP4 operand |
+| Prefill NVFP4 | `nvfp4_norm_quant`, `nvfp4_quant`, `nvfp4_qk_norm_rope`, `nvfp4_scatter_add_rows`, `nvfp4_sf_bytes` | Norm / quantize producers writing e2m1 + swizzled UE4M3 scales for the CUTLASS block-scaled GEMMs |
+| CUTLASS NVFP4 epilogues | `nvfp4_gemm_bias_res_bf16out`, `nvfp4_gemm_bias_gelu_fp4out`, `nvfp4_gemm_geglu_fold_fp4out` | W4A4 GEMMs with bias + residual (BF16 out) or GELU / GeGLU straight to the next NVFP4 operand |
+| FP8 prefill (FP16 stream) | `fp8_residual_norm_quant`, `fp8_qkv_split`, `fp8_bias_gelu_quant` | Residual + norm -> FP8, Q/K/V split with bias / q-k RMSNorm / RoPE, bias + GELU -> FP8 around per-tensor FP8 GEMMs |
+| Prefill attention | `fused_qkv_attention` | Non-causal FP16 / BF16 attention reading Q/K/V straight from projection rows (bias / RoPE on load), head_dim 64 / 72 |
+
+Pi0.5's decoder-specific consumers (`pi05_dec_fp4_*`) build only with
+`-DFLASHRT_ENABLE_PI05_NVFP4=ON`.
+
+## 13. Flint (`flash_rt_flint`, `-DFLASHRT_ENABLE_FLINT=ON`, `GPU_ARCH=120`)
+
+A separate module for the Flint official NVFP4 GGUF (W4A16: NVFP4 weights,
+BF16 activations); nothing builds into `flash_rt_kernels`. Shapes are Flint's
+(hidden 2048, 32/4 heads of 128, 256 experts top-6); the runtime only calls them with
+those, and the GEMM / GEMV launchers reject unsupported N / K.
+
+| Group | Symbols | What it is |
+|---|---|---|
+| Load | `repack_nvfp4` | GGUF type-40 blocks -> row-major e2m1 codes + UE4M3 scales, bit-exact, with interleaved / grouped row placement |
+| Decode step (PDL, graph-captured) | `embed_pdl_bf16`, `gemv_fused_w4a16`, `decode_attention_fused_bf16`, `router_norm_bf16`, `moe_gate_up_pdl_bf16`, `moe_down_combine_pdl_bf16`, `lm_head_greedy_w4a16` (`add_rmsnorm_pdl_bf16`, `argmax_next_f32` for the unfused tail) | Six kernels per MoE layer: residual-RMSNorm + QKV GEMV, Q/K norm + RoPE + KV write + split attention with sinks (cluster merge), o_proj GEMV, norm + router + top-6, routed + shared SwiGLU, down + weighted combine; then final norm + LM head + greedy pick in one kernel; static weights loaded before the dependency wait |
+| Decode reference | `embed_at_pos_bf16`, `add_rmsnorm_bf16`, `gemv_w4a16`, `qk_norm_rope_kv_bf16`, `decode_attention_bf16`, `router_topk_bf16`, `moe_gate_up_bf16`, `moe_down_combine_bf16` | Unfused step (`FLINT_DECODE=basic`), the tests' reference for the fused one |
+| Prefill (graph-captured per chunk shape) | `embed_rows_bf16`, `gemm_w4a16_qkrope`, `prefill_attention_bf16`, `gemm_w4a16`, `gemm_w4a16_grouped`, `router_topk_rows_bf16`, `moe_scan_place`, `moe_combine_norm_rows_bf16`, `advance_pos` (`qk_norm_rope_kv_rows_bf16`, `moe_combine_rows_bf16` unfused) | W4A16 tensor-core GEMM (exact dequant into `mma.sync` fragments, 16-128-row tiles, cluster split-K) for dense and expert-grouped matrices; the QKV GEMM epilogue does the Q/K norm, RoPE and KV-cache write per 128-column head tile; tensor-core router with top-6, expert placement (padding rows past the prompt take no expert slot), MoE combine fused with the next layer's residual + RMSNorm, split-KV causal / sliding attention with sinks |
+| Tuning hooks | `gemm_w4a16_cfg`, `set_gemm_override`, `set_gemv_launch_config`, `set_moe_launch_config`, `get_moe_launch_config`, `set_lm_head_rows` | Explicit launch shapes for searches; defaults need none |
+
 ---
+
+## 13. X-VLA RTX SM120 helpers (`GPU_ARCH=120/121`)
+
+Model-specific kernels for `lerobot/xvla-libero`; compiled into
+`flash_rt_kernels` only when `FLASHRT_BUILD_XVLA=ON` and GPU_ARCH is 120/121,
+and their pybind entries are under the same option plus
+`ENABLE_CUTLASS_SM120_NVFP4_W4A16`. Other architectures do not inherit these
+sources or bindings.
+
+| Group | Symbols | What it is |
+|---|---|---|
+| Opt-in shared entries | `add_bias_bf16_pdl`, `residual_add_pdl`, `layer_norm_pdl`, `quantize_bf16_to_nvfp4_swizzled_v3`, `fp8_per_token_block128_quant_bf16_v2` | Distinctly named PDL/vectorized siblings used only by the X-VLA pipeline; the existing shared symbols are unchanged |
+| Small-M NVFP4 GEMM | `xvla_fp4_gemm_bias_bf16out`, `xvla_fp4_gemm_bias_gelu_fp4out` | TMA producer + `mma.sync` block-scaled e2m1 consumers, 32-112-row M tiles for M=262/100/30; bias/BF16 out or bias+GELU+NVFP4+SF out |
+| Flow / decoder helpers | `xvla_flow_step_bf16`, `xvla_action_decoder_gemv`, `xvla_add2_bf16`, `xvla_proprio_bf16`, `xvla_finalize_bf16` | Euler step, decoder GEMV, prefix/proprio add, action postprocess |
+| Fold / norm helpers | `xvla_add_ln_quant_bf16`, `xvla_add_ln_quant_norm_bf16`, `xvla_ln_quant_bf16`, `xvla_ln_quant_bf16_nt256`, `xvla_ln_bf16` | Residual + LayerNorm + NVFP4 pack (denoise and encoder variants) |
+| Copy / cast | `xvla_copy_bf16`, `xvla_copy_f16`, `xvla_cast_f16_to_bf16` | Graph-safe staging helpers |
+| DaViT tower | `xvla_vision_resize`, `xvla_vision_im2col`, `xvla_vision_add_bias`, `xvla_vision_dwconv3x3_res`, `xvla_vision_window_attn`, `xvla_vision_window_qkv_pad[_fill]`, `xvla_vision_window_out_unpad_to_nvfp4`, `xvla_vision_channel_attn`, `xvla_vision_gelu_erf_to_nvfp4`, `xvla_vision_projector_pack` | Florence-2 DaViT-L tower at the four static stage shapes |
+| FA2 tile set | `fa2.fwd_bf16_tile64m32w2[_qnvfp4]` (`<64,32,64,2>`) and the internal `<64,64,64,4>` / `<64,32,64,4>` entries | Additive head_dim-64 instantiations of the vendored FA2 templates; see `csrc/attention/flash_attn_2_src/VENDOR.md` |
+
+## 14. GR00T N1.5 (`flash_rt_groot_n15`, `-DFLASHRT_ENABLE_GROOT_N15=ON`, `GPU_ARCH=89`)
+
+A separate module for GR00T N1.5 on RTX 4090; nothing builds into
+`flash_rt_kernels`. The forward also uses the shared `patch_im2col_nchw_bf16`,
+`embedding_lookup_bf16`, `bf16_matmul_cublaslt_ref_bf16`, the `*_hf_bf16`
+Qwen3 kernels, `GemmRunner.fp8_nt_dev` and `flash_rt_fa2`. See
+`docs/groot_n15_rtx_sm89.md`.
+
+| Group | Symbols | What it is |
+|---|---|---|
+| Torch-algorithm GEMMs | `groot_n15_linear_bias_bf16`, `groot_n15_bmm_bf16` | `x @ W^T + b` on the cuBLASLt bias-epilogue algorithm torch's addmm runs; `x @ W` on the strided-batched cuBLAS call torch.bmm makes for one batch -- both bitwise equal to PyTorch 2.5 (the release the reference pins) |
+| Norms | `groot_n15_layer_norm_bf16`, `groot_n15_layer_norm_to_f32`, `groot_n15_residual_layer_norm_f32`, `groot_n15_residual_add_f32_to_bf16`, `groot_n15_ada_layer_norm_bf16` | Residual add + LayerNorm on bf16 or fp32 residual streams, AdaLayerNorm with bf16 `(1 + scale)` / `shift` tables, rounded where the bf16-autocast reference rounds; dim <= 2048 |
+| Elementwise | `groot_n15_add_rows_bf16`, `groot_n15_bias_act_bf16`, `groot_n15_concat_bias_bf16`, `groot_n15_gelu_tanh_bf16`, `groot_n15_actions_init`, `groot_n15_euler_step` | Bias / position add, bias + ReLU / swish, action-encoder concat, GELU (tanh), flow-matching state |
+| FP8 tier | `groot_n15_quant_rows_fp8`, `groot_n15_rescale_rows_bf16` | Per-token E4M3 activation quantization; token x channel dequantization + bias after a unit-scale FP8 GEMM |
+
+## 15. Inkling 2 Mini (`flash_rt_inkling2`, `-DFLASHRT_ENABLE_INKLING2=ON`, `GPU_ARCH=120`)
+
+A separate module for `thinkingmachines/Inkling-2-Mini` at the checkpoint's
+precision (BF16 attention, NVFP4 / MXFP8 experts with NVFP4 / MXFP8 inputs);
+nothing builds into `flash_rt_kernels`. Shapes are the checkpoint's (hidden
+2304, 24/8 heads of 128, 128 experts top-8, 48 layer visits); every entry takes
+a dict of device pointers and a stream, and the launchers reject row counts
+outside `1..MAX_ROWS` (per-row programs), `1..MAX_MMA_ROWS` (tensor-core GEMVs)
+or `1..MAX_CHUNK` (prompt chunks). See `docs/inkling2_rtx_usage.md`.
+
+| Group | Symbols | What it is |
+|---|---|---|
+| Products | `gemv_multi`, `norm_rows`, `gemm` | Several BF16 GEMVs per launch over 1-8 rows (RMSNorm / gate prologues, BF16 or FP32 out, per-row arithmetic independent of the row count); RMSNorm of up to 512 rows; `C = A B^T` for prompt chunks on a cuBLAS handle of the module (BF16 inputs, FP32 accumulation, reduced-precision reductions disallowed, caller's workspace), independent of PyTorch's matmul settings |
+| Tensor-core GEMVs | `gemv_mma`, `gemv_fp8`, `gemv_fp4w` | Several GEMVs per launch over 1-16 rows on `mma.sync` m16n8k16 (FP32 accumulation), a row's result independent of the others: BF16 weights; E4M3 copies with an FP32 scale per row (FP16 MMA; one row may take the RMSNorm prologue); weight-only NVFP4 copies (E2M1, E4M3 scale per 16, FP32 per row) |
+| Layer visit | `visit_boundary`, `post_attention`, `gate_mix`, `msg_gate` | Depth attention over the block residuals with the previous visit's expert combine (verification rows: also the attention inputs' RMSNorm), message gates between passes of the looped layers (per-row kernel, MMA tiles above 8 rows; up to 8 rows the controllers' down projections, mixing and input norms in one cluster kernel with the three kernels' arithmetic), post-attention convolution and residual |
+| Attention | `kv_rows`, `attn_decode`, `attn_flash` | K / V convolutions, L2 clips, V norm and staged KV rows; split-key decode / verification attention with relative bias, sinks and the output gate (up to 8 rows computing the new rows' K / V itself); tensor-core prompt attention (BF16 Q K, bias from MMA tables, P V in two FP16 parts) |
+| Experts, per row | `expert_w13`, `expert_w2`, `expert_route`, `expert_router_route`, `expert_flat_fused`, `expert_w13_flat`, `expert_act_quant`, `expert_w2_flat` | Routing (sigmoid + bias top-8), NVFP4 (`fouroversix_mae`) / MXFP8 input quantization, exact FP4 / FP8 block products: fused for one row; flat passes over the distinct experts of up to 8 rows, with the router GEMV in the routing pass and w13 + w2 in one kernel (per-group counts of finished w13 items instead of a kernel boundary; every w13 item claimed from a counter by a running block, so the waits do not need the blocks resident at once) |
+| Experts, prompt chunks | `expert_sort`, `expert_mma_w13`, `expert_mma_w2` | Slots sorted by expert, grouped `mma.sync` `kind::mxf4nvf4` m16n8k64 (NVFP4) / `kind::mxf8f6f4` m16n8k32 (MXFP8) tiles on the checkpoint's codes and scale rows |
+| Head and speculation | `lm_head`, `accept`, `commit` | Final norm + LM head + greedy argmax over up to 8 rows (optional E4M3 weight copy), acceptance of drafts against the targets, commit of the accepted rows' KV / convolution states |
+| DSpark drafter | `mtp_context_mix`, `mtp_context_write`, `mtp_block_embed`, `mtp_norm`, `mtp_qk`, `mtp_attention`, `mtp_silu`, `mtp_rnn_in`, `mtp_gates`, `mtp_pick` | Context rows from the target features, the 8-position block over three layers, the Markov RNN head and the folded vocabulary pick |
+| DFlash 2 drafter | `df_embed`, `df_conv`, `df_conv_add_norm`, `df_qk`, `df_attention`, `df_silu`, `df_ctx_write`, `df_topk`, `df_select` | `incoai/Inkling-2-Mini-DFlash2`: the block of the anchor and 7 mask rows, two-tap grouped convolutions with the residual and norm, q / k head norm + RoPE, attention over a 2047-key window and the block (each KV head's keys read once, a cluster of 4 blocks per head), SwiGLU, context K / V writes, the mask rows' 16 largest logits and largest probability, the candidate selector's greedy path; the products on `gemv_fp8` / `gemv_fp4w` |
 
 ## Re-use decision tree
 
@@ -306,3 +398,28 @@ Shape features that currently have no fused kernels in FlashRT:
 
 File a request (or a PR adding the instantiation) if your model
 needs one of the above.
+
+## Pi0.5 SM87 gated INT8 tile (opt-in)
+
+`FLASHRT_ENABLE_PI05_GATED_TILE_SM87=ON` selects a 64x128x64 CTA tile only
+for the gated INT8 GEMM shape `(M,N,K)=(15,4096,1024)` on SM87. The existing
+`cutlass_int8_silu_gated_bf16out` binding, output type, gate and scale semantics
+are unchanged. Other shapes keep the 128-row tile. The build option defaults
+off and rejects unsupported architectures. See
+[Pi0.5 SM87 gated tile](pi05_sm87_gated_tile.md) for validation and limits.
+
+## Pi0.5 SM87 strict visual consumers (opt-in)
+
+Build with `FLASHRT_ENABLE_PI05_STRICT_VISUAL_SM87=ON`; select the path with
+`FLASHRT_PI05_STRICT_VISUAL=1`. Both are off by default. See
+[Pi0.5 strict visual consumers](pi05_sm87_strict_visual.md) for constraints,
+rounding semantics and reproduction commands.
+
+| Binding | Ownership and contract |
+|---|---|
+| `pi05_strict_visual_available` | Always-importable capability probe; false when not built |
+| `qkv_split_bias_bf16` | Existing shared BF16 bias/split kernel, additionally owned by the main target under the Pi0.5 gate; separate Qwen3-VL target unchanged |
+| `pi05_projector_bias_rms_norm_int8` | Pi0.5-owned mutable visual-prefix bias, strict BF16 residual, RMSNorm and dynamic per-token INT8; language rows unchanged |
+
+The optional bindings raise explicit not-built errors when unavailable. The
+existing patch/residual/LayerNorm and FFN strict kernels retain their ABI.

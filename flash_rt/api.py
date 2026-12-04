@@ -31,8 +31,8 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
-# Precision tiers load_model() accepts. Only the Ascend NPU backend interprets
-# anything but "auto" today; see the resolution in load_model for why a generic
+# Precision tiers load_model() accepts. Ascend selects BF16/INT8, and Apple
+# accepts BF16 only; see load_model for why a generic
 # selector cannot simply be bolted on ahead of the other backends' routing.
 _PRECISION_TIERS = ("auto", "bf16", "int8", "fp8")
 
@@ -345,6 +345,7 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                state_prompt_mode="exact",
                state_prompt_fixed_max_len=None,
                precision="auto",
+               xvla_precision="nvfp4",
                *,
                mmproj_path=None,
                backend="cpu",
@@ -363,10 +364,19 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                decoder_gate_up_variant=10,
                attention=None,
                fuse=None,
-               compile_mode=None):
+               compile_mode=None,
+               fuse_image_embeds=None,
+               use_backbone_graph=None):
     """Load a FlashRT model.
 
     Args:
+        fuse_image_embeds: GR00T N1.7 on RDNA only. True builds image/text
+            embeddings internally from raw patches or frames; False consumes
+            projected aux. None preserves the RDNA default (False).
+            Other routes reject an explicit value.
+        use_backbone_graph: GR00T N1.7 on RDNA only. Optional backbone
+            graph control, independent of infer(use_dit_graph=...). None keeps
+            the frontend default.
         checkpoint: path to checkpoint directory.
             - torch: safetensors directory
             - jax: Orbax checkpoint directory
@@ -381,9 +391,14 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             and force fresh FP8 quantization + calibration.
         weight_cache: if True (default), cache FP8-quantized weights to disk
             after first load. Only affects JAX.
-        config: model config name: "pi05", "pi0", "groot", "groot_n17",
-            "pi0fast", "motus", "wan22_ti2v_5b", "cosmos3_video",
-            "cosmos3_edge", "ltx25".
+        config: model config name: "pi05", "pi0", "groot", "groot_n15", "groot_n17",
+            "lingbot_vla_v2", "pi0fast", "motus", "dm05", "wan22_ti2v_5b", "cosmos3_video",
+            "cosmos3_edge", "xvla", "ltx25", "lawam", "vla_jepa".
+            "xvla" is lerobot/xvla-libero on RTX SM120/SM121 (torch only;
+            see ``xvla_precision``).
+            "vla_jepa" is registered for discovery only: load_model raises a
+            redirect to VlaJepaTorchFrontendRtx (per-call state + real-data
+            calibration; see docs/vla_jepa_rtx.md).
             "ltx25" is the LTX-2.5 22B distilled audio+video generator:
             drive it with set_prompt(...) + infer(...), not predict().
             "cosmos3_video" is a non-VLA text2video denoise model: drive it with
@@ -409,14 +424,20 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
               SM87  (Jetson Orin)  → ``flash_rt.hardware.rtx.*`` (experimental,
                                      Pi0.5 torch only; BF16 default, INT8
                                      via Orin env flags)
+              SM90  (H100)         → ``flash_rt.hardware.rtx.*`` (Pi0.5 torch,
+                                     BF16 only)
               gfx942 (MI300 series) → ``flash_rt.amd.*`` (CDNA3)
               gfx950 (MI350 series) → ``flash_rt.amd.*`` (CDNA4)
+              gfx1100 (Radeon Pro W7900D) → ``flash_rt.amd.*`` (RDNA 3 BF16)
               gfx1151 (Radeon 8060S) → ``flash_rt.amd.*`` (RDNA 3.5 BF16)
+              gfx1201 (Radeon AI PRO R9700) → ``flash_rt.amd.*`` (RDNA 4 BF16)
+              Apple Silicon        → ``flash_rt.hardware.mps.*`` (experimental Pi0.5 BF16)
             Pass ``"thor"`` / ``"rtx_sm120"`` / ``"rtx_sm89"`` /
-            ``"rtx_sm87"`` / ``"amd_cdna3"`` / ``"amd_cdna4"`` /
-            ``"amd_rdna35"`` explicitly to force a specific backend (useful
-            for cross-hardware debugging).
-        action_dim: Explicit robot output dimension for the RDNA Pi0.5 and
+            ``"rtx_sm87"`` / ``"rtx_sm90"`` / ``"amd_cdna3"`` / ``"amd_cdna4"`` /
+            ``"amd_rdna3"`` / ``"amd_rdna35"`` / ``"amd_rdna4"`` /
+            ``"apple_mps"`` explicitly to
+            force a backend (useful for cross-hardware debugging).
+        action_dim: Explicit robot output dimension for the Apple/RDNA Pi0.5 and
             Jetson Pi frontends. RDNA may instead read output_action_dim from
             checkpoint config.json; normalization statistics are not a schema.
         embodiment_tag: GROOT only. Per-embodiment MLP slot to load. Passing
@@ -482,32 +503,39 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
         decoder_gate_up_variant: Cutlass NVFP4 decoder Gate+Up GEMM variant
             (production default ``10``).
         precision: Execution tier, one of ``"auto"``, ``"bf16"``, ``"int8"``
-            or ``"fp8"``. **Interpreted by the Ascend NPU backend only**; on
-            every other arch anything but ``"auto"`` raises, because those
+            or ``"fp8"``. Apple MPS accepts ``"auto"`` / ``"bf16"``.
+            Ascend accepts auto / bf16 / int8. AMD RDNA LingBot-VLA-v2
+            accepts auto / bf16. On other architectures anything but auto
+            raises, because those
             backends select their tier through ``use_fp8``/``use_fp4``/
             ``use_fp16`` while the frontend class is being chosen. On Ascend,
             ``"fp8"`` raises (910/A2 parts have no FP8 tensor hardware), and
             ``"int8"`` selects the frozen static INT8 tier whose scales are
             set at setup: give it real observations through
             :meth:`VLAModel.calibrate` before the first ``predict()``.
+        xvla_precision: X-VLA torch RTX only. One of ``"nvfp4"`` (default),
+            ``"fp8"`` or ``"bf16"``; selects the action-transformer and
+            encoder weight/activation precision. The DaViT tower runs
+            NVFP4 W4A4.
         use_fp8: Enable FP8 execution where the selected frontend supports
             an FP8/BF16 switch. Defaults to True to preserve existing
-            performance-oriented behavior.
+            performance-oriented behavior. On SM90 (H100) only BF16 is
+            validated, so the option is turned off there with a warning.
         use_fp16: Opt-in non-quantized full-FP16 path for Pi0.5 on Thor/RTX
             SM120/SM89, GROOT N1.6 on Thor/RTX SM120, and GROOT N1.7 on
             Thor/RTX SM120/SM89. Only valid with ``use_fp8=False``; an A/B
             reference against the quantized default. On GROOT N1.7 the
             default is FP8 (FP8 backbone + bf16 DiT), so ``use_fp8=False``
             without ``use_fp16=True`` raises.
-        num_steps: Pi0/Pi0.5 torch only when supported. Number of
-            flow-matching ODE steps. ``None`` uses the frontend default.
+        num_steps: Pi0/Pi0.5 and LingBot-VLA-v2 torch when supported. Number of
+            flow-matching ODE steps. None uses the frontend default.
         vision_pool_factor: Pi0.5 torch RTX/Orin only. Spatial pooling factor
             for vision tokens; valid values are 1, 2, or 4. ``None`` keeps
             the frontend default.
         vision_num_layers: Pi0.5 torch RTX/Orin only. Number of SigLIP vision
             layers to execute; valid range is 1-27. ``None`` keeps the
             frontend default.
-        cache_frames: Pi0.5 torch RTX/Orin and AMD CDNA4/RDNA 3.5 only.
+        cache_frames: Pi0.5 torch RTX/Orin and AMD CDNA4/RDNA only.
             Temporal K/V reuse period.
             1 runs the full vision+encoder+decoder path on every frame; 2
             alternates full and decoder-only frames. ``None`` keeps the
@@ -544,6 +572,13 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
     Returns:
         VLAModel instance with .predict() method.
     """
+    for name, value in (("fuse_image_embeds", fuse_image_embeds),
+                        ("use_backbone_graph", use_backbone_graph)):
+        if value is not None:
+            if not isinstance(value, bool):
+                raise TypeError(f"{name} must be a bool or None")
+            if (config, framework) != ("groot_n17", "torch"):
+                raise ValueError(f"{name} only supports GR00T N1.7 torch on RDNA")
     # Qwen3-VL is a chat-style VLM, not a VLA predict(images, ...) model. It
     # is registered in _PIPELINE_MAP for resolve_pipeline_class/discovery, but
     # load_model's VLAModel wrapper would expose the wrong runtime surface.
@@ -561,6 +596,23 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             "Qwen3VlTorchFrontendRtxBF16\n"
             "See docs/qwen3_vl_fp8_sm89.md, docs/qwen3_vl_nvfp4.md, "
             "docs/qwen3_vl_thor.md and docs/qwen3_vl_rtx_bf16.md.")
+
+    # Alpamayo 1.5 takes multi-camera frames plus ego history and returns a
+    # trajectory with reasoning text, not the VLAModel predict(images) surface.
+    if config == "alpamayo15":
+        raise NotImplementedError(
+            "config='alpamayo15' is not served through load_model's VLA wrapper. "
+            "Construct the Thor frontend directly:\n"
+            "    from flash_rt.frontends.torch.alpamayo15_thor import "
+            "Alpamayo15TorchFrontendThor\n"
+            "See docs/alpamayo15.md.")
+    if config == "alpamayo15_flashdrive":
+        raise NotImplementedError(
+            "config='alpamayo15_flashdrive' is a streaming rollout (one call per window) and is not "
+            "served through load_model's VLA wrapper. Construct the Thor frontend directly:\n"
+            "    from flash_rt.frontends.torch.alpamayo15_flashdrive_thor import "
+            "Alpamayo15FlashDriveTorchFrontendThor\n"
+            "See docs/alpamayo15.md.")
 
     if framework == "jetson_pi" and (use_fp4_decoder or use_fa4):
         raise ValueError(
@@ -590,18 +642,40 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             raise ValueError(
                 f"Unknown Jetson-PI config: {config}. "
                 "Supported: pi0, pi05, llm, mllm")
-    elif config not in ("pi05", "groot", "groot_n17", "pi0", "pi0fast",
+    elif config not in ("pi05", "groot", "groot_n15", "groot_n17", "pi0",
+                      "pi0fast", "lingbot_vla_v2",
                       "motus", "wan22_ti2v_5b", "cosmos3_video",
                       "cosmos3_edge", "nexn2", "qwen36_moe", "spark_x25",
-                      "hyvla", "ltx25"):
+                      "flint", "inkling2", "hyvla", "xvla", "ltx25", "dm05", "qwen3_4b", "lawam",
+                      "molmoact2", "vla_jepa"):
         raise ValueError(
             f"Unknown config: {config}. "
-            f"Supported: pi05, groot, groot_n17, pi0, pi0fast, motus, "
+            f"Supported: pi05, groot, groot_n15, groot_n17, pi0, pi0fast, lingbot_vla_v2, motus, "
             f"wan22_ti2v_5b, cosmos3_video, cosmos3_edge, nexn2, "
-            f"qwen36_moe, spark_x25, hyvla, ltx25")
+            f"qwen36_moe, spark_x25, flint, inkling2, hyvla, xvla, ltx25, dm05, qwen3_4b, "
+            f"lawam, molmoact2, vla_jepa")
     if framework not in ("torch", "jax", "jetson_pi"):
         raise ValueError(
             f"Unknown framework: {framework}. Supported: torch, jax, jetson_pi")
+
+    # VLA-JEPA (LeRobot) takes the 8-dim robot state on every call and its
+    # NVFP4 block/layer selection is calibrated on real observations before
+    # capture, so it does not fit load_model's predict(images, prompt)
+    # wrapper. Registered in _PIPELINE_MAP for discoverability; constructed
+    # directly. Checked before GPU detection so the redirect fires anywhere.
+    if config == "vla_jepa":
+        raise NotImplementedError(
+            "config='vla_jepa' needs the robot state on every call and a "
+            "real-observation NVFP4 calibration before graph capture, so it "
+            "is not served through load_model's predict(images, prompt) "
+            "wrapper. Construct it directly:\n"
+            "    from flash_rt.frontends.torch.vla_jepa_rtx import "
+            "VlaJepaTorchFrontendRtx\n"
+            "    fe = VlaJepaTorchFrontendRtx(ckpt, llm_precision='nvfp4')\n"
+            "    fe.set_prompt(task, observation_frame)\n"
+            "    fe.calibrate(samples)      # real (frames, state) pairs\n"
+            "    actions = fe.infer(frames, state)\n"
+            "See docs/vla_jepa_rtx.md.")
 
     # Drives the Jetson-PI provider through frt_model_runtime_v1 via ctypes.
     # No torch/jax or GPU architecture detection is involved. The action chunk
@@ -697,13 +771,51 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             "    from flash_rt.frontends.torch.nexn2_rtx import "
             "Nexn2TorchFrontendRtx\n"
             "See docs/nexn2_usage.md.")
+    # MolmoAct2 is a VLA, but its observation is (3 fixed views, 14-dim robot
+    # state, optional flow noise) and its CUDA Graph must be calibrated on
+    # real observations before capture, so it does not fit the predict(images,
+    # prompt) wrapper. Registered in _PIPELINE_MAP for discoverability;
+    # constructed directly (checked before GPU detection so the redirect
+    # fires on any machine).
+    if config == "molmoact2":
+        raise NotImplementedError(
+            "config='molmoact2' needs the robot state on every call and a "
+            "real-observation calibration before graph capture, so it is not "
+            "served through load_model's predict(images, prompt) wrapper. "
+            "Construct it directly:\n"
+            "    from flash_rt.frontends.torch.molmoact2_rtx import "
+            "MolmoAct2TorchFrontendRtx\n"
+            "    fe = MolmoAct2TorchFrontendRtx(ckpt, precision='nvfp4')\n"
+            "    fe.set_prompt(task)\n"
+            "    fe.calibrate(samples)       # real (images, state) pairs\n"
+            "    fe.record_infer_graph()\n"
+            "    actions = fe.infer(images, state)['actions']\n"
+            "See docs/molmoact2_usage.md.")
     if config == "qwen36_moe":
         raise NotImplementedError(
             "config='qwen36_moe' is a text LLM and is not served through "
             "load_model's VLA wrapper. Construct it directly:\n"
             "    from flash_rt.frontends.torch.qwen36_moe import "
-            "Qwen36MoeTextFrontend\n"
+            "Qwen36MoeTextFrontend              # RTX 5090 / Thor, BF16 checkpoint\n"
+            "    from flash_rt.frontends.torch.qwen36_moe_mps import "
+            "Qwen36MoeTorchFrontendMps    # Apple Silicon, MLX int4\n"
             "See docs/qwen36_moe_usage.md.")
+    if config == "flint":
+        raise NotImplementedError(
+            "config='flint' is a text LLM and is not served through "
+            "load_model's VLA wrapper. Construct it directly:\n"
+            "    from flash_rt.frontends.torch.flint_rtx import "
+            "FlintTorchFrontendRtx            # RTX 5090, NVFP4 GGUF\n"
+            "    from flash_rt.frontends.torch.flint_mps import "
+            "FlintTorchFrontendMps            # Apple Silicon, MLX int4\n"
+            "See docs/flint_usage.md.")
+    if config == "inkling2":
+        raise NotImplementedError(
+            "config='inkling2' is a text LLM and is not served through "
+            "load_model's VLA wrapper. Construct it directly:\n"
+            "    from flash_rt.frontends.torch.inkling2_mps import "
+            "Inkling2TorchFrontendMps         # Apple Silicon, NVFP4 / MXFP8\n"
+            "See docs/inkling2_apple_usage.md.")
     if config == "spark_x25":
         raise NotImplementedError(
             "config='spark_x25' is a text LLM and is not served through "
@@ -711,15 +823,44 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             "    from flash_rt.frontends.torch.spark_x25_rtx import "
             "SparkX25TorchFrontendRtx\n"
             "See docs/spark_x25_usage.md.")
+    if config == "qwen3_4b":
+        raise NotImplementedError(
+            "config='qwen3_4b' is a text LLM and is not served through "
+            "load_model's VLA wrapper. Construct it directly:\n"
+            "    from flash_rt.frontends.torch.qwen3_4b_rtx import "
+            "Qwen3_4BTorchFrontendRtx    # RTX SM120\n"
+            "    # (Qwen3_4BTorchFrontendRtxSm89 from the same module on SM89)\n"
+            "    from flash_rt.frontends.torch.qwen3_4b_thor import "
+            "Qwen3_4BTorchFrontendThor   # Jetson Thor SM110\n"
+            "See docs/qwen3_4b_bf16.md.")
 
     from flash_rt.hardware import detect_arch, resolve_pipeline_class
     arch = detect_arch() if hardware == "auto" else hardware
+    if config == "groot_n17" and arch in ("amd_rdna3", "amd_rdna35", "amd_rdna4"):
+        if use_fp4 or use_fp16:
+            raise ValueError(
+                "GR00T N1.7 on RDNA supports BF16 only; "
+                "leave use_fp4/use_fp16 disabled")
+    if (fuse_image_embeds is not None or use_backbone_graph is not None) and arch not in (
+            "amd_rdna3", "amd_rdna35", "amd_rdna4"):
+        raise ValueError("fuse_image_embeds/use_backbone_graph only support GR00T N1.7 on RDNA")
+
+    if config == "lawam" and (framework, arch) != ("torch", "rtx_sm120"):
+        raise ValueError("LaWAM supports framework='torch', hardware='rtx_sm120' only")
+
+    if config == "dm05":
+        if (framework, arch) != ("torch", "rtx_sm120"):
+            raise ValueError("DM05 supports framework='torch', hardware='rtx_sm120' only")
+        if not use_fp4 or not use_fp8 or use_fp16:
+            raise ValueError("DM05 requires its mixed tier: use_fp4=True, use_fp8=True, use_fp16=False")
+        if action_dim not in (None, 7) or action_horizon not in (None, 10):
+            raise ValueError("DM05-LIBERO emits 10-step, 7-component action chunks")
 
     # Precision tier, resolved before any backend import so an impossible
     # request fails the same way on every machine, including one with no
     # accelerator of that kind installed.
     #
-    # Scope is deliberately the Ascend backend only. The other backends choose
+    # Ascend and Apple interpret named precision tiers. Other backends choose
     # their tier through use_fp8 / use_fp4 / use_fp16, and those are consulted
     # while the frontend class is being chosen, well before this point: a
     # generic tier arriving afterwards could not change the routing it was
@@ -730,10 +871,77 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
     if precision not in _PRECISION_TIERS:
         raise ValueError(
             f"precision must be one of {sorted(_PRECISION_TIERS)}, got {precision!r}")
+    if config == "lingbot_vla_v2":
+        if framework != "torch" or arch not in ("amd_rdna3", "amd_rdna35", "amd_rdna4"):
+            raise ValueError("LingBot-VLA-v2 requires framework='torch' and AMD RDNA hardware")
+        if precision not in ("auto", "bf16") or (
+                use_fp4 or use_fp16 or use_fa4 or use_fp4_decoder
+                or use_fp4_encoder_attn or use_fp4_siglip_ffn):
+            raise ValueError("LingBot-VLA-v2 on RDNA supports BF16 only")
+        if action_dim is not None:
+            raise ValueError("LingBot-VLA-v2 returns the policy's padded action channels")
+        if fuse_image_embeds is not None or use_backbone_graph is not None:
+            raise ValueError("LingBot-VLA-v2 uses infer(use_graph=...) to control its inference graph")
+        pipe_cls = resolve_pipeline_class(config, framework, arch)
+        kwargs = dict(num_views=num_views, num_steps=num_steps, action_horizon=action_horizon,
+                      hardware=arch, use_fp8=False)
+        if device is not None:
+            kwargs["device"] = device
+        return VLAModel(pipe_cls(checkpoint, **kwargs), framework)
+    if arch == "apple_mps":
+        if precision not in ("auto", "bf16"):
+            raise ValueError("Apple MPS currently supports precision='bf16' only")
+        if (use_fp4 or use_fp16 or use_fa4 or use_fp4_decoder
+                or use_fp4_encoder_attn or use_fp4_siglip_ffn):
+            raise ValueError("Apple MPS supports BF16 only; FP4, FP16 and FA4 options are unavailable")
+        if state_prompt_mode != "exact" or state_prompt_fixed_max_len is not None:
+            raise ValueError("Apple MPS uses eager execution and exact prompt lengths")
+        if cache_frames not in (None, 1):
+            raise ValueError("Apple MPS currently requires cache_frames=1")
+        if use_fp8:
+            logger.warning("Apple MPS uses BF16; disabling the default use_fp8 option")
+        pipe_cls = resolve_pipeline_class(config, framework, arch)
+        kwargs = {"num_views": num_views, "action_dim": action_dim}
+        if num_steps is not None:
+            kwargs["num_steps"] = num_steps
+        # MPS uses torch operators directly and needs no CUDA/HIP extension,
+        # calibration, autotuning, or CUDA graph capture.
+        return VLAModel(pipe_cls(checkpoint, **kwargs), framework)
+    if (config, framework, arch, precision) == ("pi05", "torch", "thor", "bf16"):
+        if (use_fp8 or use_fp4 or use_fp16 or use_fa4 or use_fp4_decoder
+                or use_fp4_encoder_attn or use_fp4_siglip_ffn):
+            raise ValueError("Pi0.5 Thor BF16 requires use_fp8=False and no FP4/FP16/FA4 options")
+        if (num_views != 1 or num_steps not in (None, 10) or action_horizon not in (None, 10)
+                or action_dim not in (None, 7) or state_prompt_mode != "exact"
+                or state_prompt_fixed_max_len is not None or cache_frames not in (None, 1)):
+            raise ValueError("Pi0.5 Thor BF16 requires one view, text-only input, and 10x7 LIBERO actions")
+        from flash_rt.frontends.torch.pi05_thor_bf16 import Pi05TorchFrontendThorBf16
+
+        return VLAModel(Pi05TorchFrontendThorBf16(checkpoint), framework)
+    if arch == "rtx_sm90":
+        # H100: the BF16 Pi0.5 pipeline is the one tier validated on SM90.
+        # An unsupported config is refused first, by the resolver's own
+        # message. FP4, FP16 and FA4 are options somebody passed, so they
+        # raise. use_fp8=True is load_model's default on every target and
+        # cannot be told from a request, so it is turned off with a warning
+        # rather than routed to FP8 kernels never validated there.
+        from flash_rt.hardware import _SM90_ALLOWED
+        if (config, framework, arch) not in _SM90_ALLOWED:
+            resolve_pipeline_class(config, framework, arch)
+        if (use_fp4 or use_fp16 or use_fa4 or use_fp4_decoder
+                or use_fp4_encoder_attn or use_fp4_siglip_ffn):
+            raise ValueError(
+                "SM90 (H100) supports BF16 only; FP4, FP16 and FA4 options "
+                "are unavailable")
+        if use_fp8:
+            use_fp8 = False
+            logger.warning(
+                "SM90 (H100) runs the BF16 pipeline only; turning use_fp8 "
+                "(load_model's default) off")
     if precision != "auto" and arch != "npu":
         raise ValueError(
-            f"precision={precision!r} is implemented for the Ascend NPU "
-            f"backend only; on arch {arch!r} the tier is selected by "
+            f"precision={precision!r} is unavailable for config={config!r}, "
+            f"framework={framework!r}, arch={arch!r}. Other GPU tiers are selected by "
             "use_fp8 / use_fp4 / use_fp16. Pass precision='auto'.")
     if arch == "npu" and precision == "fp8":
         raise ValueError(
@@ -759,24 +967,30 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                 f"-DGPU_ARCH={'gfx942' if arch == 'amd_cdna3' else 'gfx950'} && "
                 "cmake --build build-amd -j\n"
                 "See docs/deployment_amd.md.") from exc
-    elif arch == "amd_rdna35":
+    elif arch in ("amd_rdna3", "amd_rdna35", "amd_rdna4"):
+        rdna_gfx, rdna_label = {
+            "amd_rdna3": ("gfx1100", "RDNA 3"),
+            "amd_rdna35": ("gfx1151", "RDNA 3.5"),
+            "amd_rdna4": ("gfx1201", "RDNA 4"),
+        }[arch]
+        import torch  # initialize ROCm wheel libraries before the HIP extension
         try:
             import flash_rt.amd.flash_rt_amd_kernels  # noqa: F401
         except ImportError as exc:
             raise ImportError(
                 "flash_rt.amd.flash_rt_amd_kernels is not built for the "
-                "AMD RDNA 3.5 backend. Build it with:\n"
-                "    bash scripts/amd/build_amd.sh gfx1151\n"
-                "See the RDNA 3.5 section in docs/deployment_amd_pi05.md."
+                f"AMD {rdna_label} backend. Build it with:\n"
+                f"    bash scripts/amd/build_amd.sh {rdna_gfx}\n"
+                "See the RDNA sections in docs/deployment_amd_pi05.md."
             ) from exc
-        # The first RDNA 3.5 tier is intentionally BF16. load_model's
-        # historical default is use_fp8=True; coerce that default explicitly
-        # rather than routing to the gfx950 FP8 kernels.
+        # RDNA wave32 tiers are intentionally BF16. load_model's historical
+        # default is use_fp8=True; coerce that default explicitly rather than
+        # routing to the gfx950 FP8 kernels.
         if use_fp8:
             use_fp8 = False
             logger.warning(
-                "AMD RDNA 3.5 backend currently supports BF16 only; "
-                "disabling use_fp8.")
+                "AMD %s backend currently supports BF16 only; "
+                "disabling use_fp8.", rdna_label)
     elif arch == "npu":
         # Ascend NPU backend runs on torch_npu ops (aclnn) plus this repo's own
         # CCE kernels. No root CMake target and no PyTorch C++ extension is
@@ -885,7 +1099,13 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                 "GROOT N1.7 on RTX defaults to FP8; there is no separate "
                 "non-FP16 BF16 fallback. For the non-quantized full-FP16 "
                 "reference pass use_fp16=True, use_fp8=False.")
-        if arch == "rtx_sm120":
+        if arch == "rtx_sm120" and use_fp4:
+            # NVFP4 DiT action head on the skinny W4A4 family (FP8 backbone).
+            from flash_rt.frontends.torch.groot_n17_rtx_fp4 import (
+                GrootN17TorchFrontendRtxFP4,
+            )
+            pipe_cls = GrootN17TorchFrontendRtxFP4
+        elif arch == "rtx_sm120":
             from flash_rt.frontends.torch.groot_n17_rtx_fp8 import (
                 GrootN17TorchFrontendRtxFP8,
             )
@@ -996,8 +1216,22 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             logger.info("GROOT N1.7 Thor NVFP4 tier enabled")
         use_fp4 = False  # do not fall through to the Pi0.5 FP4 routing
 
+    # DM05 owns its explicit mixed tier; do not route through the Thor FP4 module.
+    _dm05_fp4 = config == "dm05" and use_fp4
+    if _dm05_fp4:
+        use_fp4 = False
+
     # ── FP4 routing (Pi0.5 torch + Pi0.5 JAX on Thor, HyVLA torch on Thor) ──
     _hyvla_fp4 = False
+    _rtx_nvfp4 = False
+    if use_fp4 and framework == "torch" and arch == "rtx_sm120" \
+            and config in ("pi05", "groot_n17"):
+        # RTX SM120 NVFP4 tiers live in flash_rt_kernels (skinny W4A4 family
+        # and the SM120 block-scaled GEMMs), not in the Thor flash_rt_fp4
+        # extension. GROOT N1.7 was routed to its NVFP4 frontend above; Pi0.5
+        # gets the NVFP4 prefix and decoder tiers on the RTX frontend.
+        _rtx_nvfp4 = True
+        use_fp4 = False
     if use_fp4:
         _fp4_ok = (
             (config == "pi05" and framework in ("torch", "jax") and arch == "thor")
@@ -1019,10 +1253,11 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             else:
                 logger.warning(
                     "use_fp4=True is only supported for config='pi05' with "
-                    "framework in ('torch', 'jax') on Thor, or config='hyvla' "
-                    "with framework='torch' on Thor; got config='%s' "
-                    "framework='%s' hardware='%s'. Falling back to FP8.",
-                    config, framework, arch)
+                    "framework in ('torch', 'jax') on Thor, config='hyvla' "
+                    "with framework='torch' on Thor, or config in ('pi05', "
+                    "'groot_n17') with framework='torch' on RTX SM120; got "
+                    "config='%s' framework='%s' hardware='%s'. Falling back "
+                    "to FP8.", config, framework, arch)
             use_fp4 = False
         else:
             try:
@@ -1084,12 +1319,34 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
         from types import SimpleNamespace
         sig = SimpleNamespace(parameters=parameters)
     kwargs: dict = {"num_views": num_views}
-    if arch == "amd_rdna35" and "action_dim" in sig.parameters and action_dim is not None:
+    for name, value in (("fuse_image_embeds", fuse_image_embeds),
+                        ("use_backbone_graph", use_backbone_graph)):
+        if value is None:
+            continue
+        if config != "groot_n17" or framework != "torch" or name not in sig.parameters:
+            raise ValueError(f"{name} is not supported by {pipe_cls.__name__}")
+        kwargs[name] = value
+    if config == "xvla":
+        if xvla_precision not in ("bf16", "fp8", "nvfp4"):
+            raise ValueError(
+                f"xvla_precision must be one of bf16/fp8/nvfp4; got {xvla_precision!r}"
+            )
+        kwargs["precision"] = xvla_precision
+    if (arch in ("amd_rdna3", "amd_rdna35", "amd_rdna4")
+            and "action_dim" in sig.parameters and action_dim is not None):
         kwargs["action_dim"] = action_dim
     if "hardware" in sig.parameters:
         kwargs["hardware"] = arch
     if "use_fp8" in sig.parameters:
         kwargs["use_fp8"] = use_fp8
+    if _rtx_nvfp4 and config == "pi05":
+        if "decoder_precision" in sig.parameters and "prefix_precision" in sig.parameters:
+            kwargs["prefix_precision"] = "nvfp4"
+            kwargs["decoder_precision"] = "nvfp4"
+        else:
+            logger.warning(
+                "use_fp4=True: %s has no NVFP4 tier; falling back to FP8.",
+                pipe_cls.__name__)
     # A named tier reaches here only for the Ascend backend, and only as
     # "bf16" or "int8"; everything else was refused before the frontend was
     # chosen. A frontend that cannot take the tier is an error rather than a
@@ -1110,7 +1367,7 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
             decode_graph_steps=decode_graph_steps,
             max_decode_steps=max_decode_steps,
         )
-    elif config in ("groot", "groot_n17"):
+    elif config in ("groot", "groot_n15", "groot_n17"):
         # rtx-side GROOT accepts embodiment_tag + action_horizon; Thor-side
         # GROOT accepts embodiment_tag + autotune. Feature-detect via the
         # concrete class signature so one call site works for both.
@@ -1135,6 +1392,10 @@ def load_model(checkpoint, framework="torch", num_views=2, autotune=3,
                             ("compile_mode", compile_mode)):
             if value is not None and name in sig.parameters:
                 kwargs[name] = value
+    elif config == "dm05":
+        kwargs["use_fp4"] = _dm05_fp4
+        if num_steps is not None:
+            kwargs["num_steps"] = num_steps
     elif config == "hyvla":
         # The NVFP4 tier must reach the frontend explicitly; the generic
         # kwarg set never forwards use_fp4. It is the RTX SM120 default

@@ -30,7 +30,7 @@ from __future__ import annotations
 
 
 def detect_arch() -> str:
-    """Return a short string identifier for the current CUDA device.
+    """Return a short string identifier for the current accelerator.
 
     Supported:
         ``"npu"``       — Huawei Ascend via torch_npu (CANN 7/8, 910/A2+)
@@ -38,9 +38,14 @@ def detect_arch() -> str:
         ``"rtx_sm120"`` — RTX 5090 / DGX Spark GB10 Blackwell, SM120/SM121
         ``"rtx_sm89"``  — RTX 4090 / Ada, SM89 (cc 8.9)
         ``"rtx_sm87"``  — Jetson Orin via RTX consumer backend, SM87 (cc 8.7)
+        ``"rtx_sm90"``  — H100 (Hopper), SM90 (cc 9.0); Pi0.5 torch, BF16
         ``"amd_cdna3"`` — AMD Instinct MI300 series, ROCm (gfx942)
         ``"amd_cdna4"`` — AMD Instinct MI350 series, ROCm (gfx950)
+        ``"amd_rdna3"``  — AMD RDNA 3 (gfx1100 / Radeon Pro W7900D)
         ``"amd_rdna35"`` — AMD RDNA 3.5 (gfx1151 / Radeon 8060S)
+        ``"amd_rdna4"``  — AMD RDNA 4 (gfx1201 / Radeon AI PRO R9700)
+        ``"apple_mps"`` — Apple Silicon (Pi0.5 BF16 via PyTorch MPS; Flint, Qwen3.6-35B-A3B and Inkling 2
+                          Mini on the native Metal plan)
 
     Raises RuntimeError if no supported accelerator is available or the
     card has an unsupported SM level. Deliberately strict: silently
@@ -72,9 +77,14 @@ def detect_arch() -> str:
     if npu_available:
         return "npu"
     if not torch.cuda.is_available():
+        import platform
+        mps = getattr(torch.backends, "mps", None)
+        if (platform.system() == "Darwin" and platform.machine() == "arm64"
+                and mps is not None and mps.is_available()):
+            return "apple_mps"
         raise RuntimeError(
-            "FlashRT requires a CUDA- or ROCm-capable GPU "
-            "(torch.cuda.is_available()==False)")
+            "FlashRT requires a supported CUDA, ROCm, Ascend, or Apple Silicon "
+            "MPS accelerator; none is available")
     if getattr(torch.version, "hip", None):
         # ROCm build: route by the gfx architecture name, not the CUDA
         # cc tuple (which ROCm fills with unrelated values).
@@ -84,13 +94,18 @@ def detect_arch() -> str:
             return "amd_cdna3"
         if base_arch == "gfx950":
             return "amd_cdna4"
+        if base_arch == "gfx1100":
+            return "amd_rdna3"
         if base_arch == "gfx1151":
             return "amd_rdna35"
+        if base_arch == "gfx1201":
+            return "amd_rdna4"
         raise RuntimeError(
             f"FlashRT: unsupported ROCm GPU arch {gcn!r}. "
             "Supported: gfx942 (MI300 series / CDNA3), "
-            "gfx950 (MI350 series / CDNA4), or gfx1151 "
-            "(Radeon 8060S / Ryzen AI Max+ 395).")
+            "gfx950 (MI350 series / CDNA4), gfx1100 (W7900D / RDNA 3), gfx1151 "
+            "(Radeon 8060S / Ryzen AI Max+ 395), or gfx1201 "
+            "(Radeon AI PRO R9700 / RDNA 4).")
     major, minor = torch.cuda.get_device_capability()
     if (major, minor) == (11, 0):
         return "thor"
@@ -100,10 +115,13 @@ def detect_arch() -> str:
         return "rtx_sm87"
     if (major, minor) == (8, 9):
         return "rtx_sm89"
+    if (major, minor) == (9, 0):
+        return "rtx_sm90"
     raise RuntimeError(
         f"FlashRT: unsupported GPU SM {major}.{minor}. "
         f"Supported architectures: SM110 (Thor), SM120/SM121 (Blackwell), "
-        f"SM89 (RTX 4090), SM87 (Jetson Orin experimental)."
+        f"SM89 (RTX 4090), SM87 (Jetson Orin experimental), "
+        f"SM90 (H100, Pi0.5 BF16)."
     )
 
 
@@ -112,12 +130,62 @@ def detect_arch() -> str:
 # drag in every backend. External plugins may add entries to this dict
 # to register new models — see ``docs/plugin_model_template.md``.
 _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
+    # Higgs is TTS, constructed directly through its factory rather than the
+    # VLA wrapper. RDNA capabilities bind precision implementations at setup.
+    ("higgs_audio_v3", "torch", "rtx_sm120"):
+        ("flash_rt.frontends.torch.higgs_audio_v3_rtx", "HiggsAudioV3TorchFrontendRtx"),
+    ("higgs_audio_v3", "torch", "rtx_sm89"):
+        ("flash_rt.frontends.torch.higgs_audio_v3_rtx", "HiggsAudioV3TorchFrontendRtx"),
+    ("higgs_audio_v3", "torch", "amd_rdna3"):
+        ("flash_rt.amd.frontends.torch.higgs_audio_v3_rdna", "HiggsAudioV3TorchFrontendAmdRdna"),
+    ("higgs_audio_v3", "torch", "amd_rdna35"):
+        ("flash_rt.amd.frontends.torch.higgs_audio_v3_rdna", "HiggsAudioV3TorchFrontendAmdRdna"),
+    ("higgs_audio_v3", "torch", "amd_rdna4"):
+        ("flash_rt.amd.frontends.torch.higgs_audio_v3_rdna", "HiggsAudioV3TorchFrontendAmdRdna"),
+    # ── MolmoAct2 (allenai) VLA ──
+    # Native-kernel RTX SM120 path: ViT + pooled adapter + Qwen2.5-style
+    # VLM prefill + per-layer-KV flow-matching action expert, captured as
+    # one CUDA Graph. See flash_rt/models/molmoact2/pipeline_rtx.py.
+    ("molmoact2", "torch", "rtx_sm120"):
+        ("flash_rt.frontends.torch.molmoact2_rtx",
+         "MolmoAct2TorchFrontendRtx"),
+
     # ── Spark-X2.5-4B ──
     # Discovery only, like qwen3_vl: this is a text decoder, not a VLA, so it is
     # constructed directly rather than through load_model's wrapper. SM120 only
     # -- the kernels build into a separate module gated on GPU_ARCH 120.
     ("spark_x25", "torch", "rtx_sm120"):
         ("flash_rt.frontends.torch.spark_x25_rtx", "SparkX25TorchFrontendRtx"),
+    # Inkling 2 Mini (thinkingmachines/Inkling-2-Mini, NVFP4 / MXFP8 experts) with its DSpark drafter: text LLM,
+    # constructed directly. SM120 kernels in the separate module flash_rt_inkling2 (FLASHRT_ENABLE_INKLING2).
+    ("inkling2", "torch", "rtx_sm120"):
+        ("flash_rt.frontends.torch.inkling2_rtx", "Inkling2TorchFrontendRtx"),
+    # Flint (RecursiveSI/flint) official NVFP4 GGUF: text LLM, constructed directly (see flash_rt/api.py).
+    ("flint", "torch", "rtx_sm120"):
+        ("flash_rt.frontends.torch.flint_rtx", "FlintTorchFrontendRtx"),
+    # Flint MLX affine int4 checkpoint (RecursiveSI/flint-int4) on Apple Silicon through the native Metal
+    # plan (no torch at runtime): text LLM, constructed directly (see flash_rt/api.py).
+    ("flint", "torch", "apple_mps"):
+        ("flash_rt.frontends.torch.flint_mps", "FlintTorchFrontendMps"),
+    # Inkling 2 Mini (thinkingmachines/Inkling-2-Mini, NVFP4 / MXFP8 experts) on Apple Silicon through the native
+    # Metal plan (no torch at runtime), with its DSpark drafter: text LLM, constructed directly (see flash_rt/api.py).
+    ("inkling2", "torch", "apple_mps"):
+        ("flash_rt.frontends.torch.inkling2_mps", "Inkling2TorchFrontendMps"),
+
+    # DM05 uses its own Gemma3 prefix and action expert; it is not a Pi0.5 checkpoint.
+    ("dm05", "torch", "rtx_sm120"):
+        ("flash_rt.frontends.torch.dm05_rtx", "Dm05TorchFrontendRtx"),
+
+    # LaWAM (LeRobot checkpoint): Qwen3-VL + latent action model + flow DiT.
+    ("lawam", "torch", "rtx_sm120"):
+        ("flash_rt.frontends.torch.lawam_rtx", "LawamTorchFrontendRtx"),
+
+    # ── VLA-JEPA (LeRobot) ──
+    # Registered for discovery. The policy takes the 8-dim robot state on every
+    # call and needs a real-observation NVFP4 calibration before graph capture,
+    # so load_model redirects to the direct frontend (docs/vla_jepa_rtx.md).
+    ("vla_jepa", "torch", "rtx_sm120"):
+        ("flash_rt.frontends.torch.vla_jepa_rtx", "VlaJepaTorchFrontendRtx"),
 
     # ── Pi0.5 ──
     ("pi05", "torch", "thor"):
@@ -126,15 +194,28 @@ _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
         ("flash_rt.frontends.torch.pi05_rtx", "Pi05TorchFrontendRtx"),
     ("pi05", "torch", "rtx_sm87"):
         ("flash_rt.frontends.torch.pi05_rtx", "Pi05TorchFrontendRtx"),
+    # H100 (SM90, Hopper): the RTX frontend bound to its BF16 pipeline. The
+    # binding class refuses the FP8 / NVFP4 / INT8 tiers, none of which is
+    # validated on SM90. See docs/pi05_sm90.md.
+    ("pi05", "torch", "rtx_sm90"):
+        ("flash_rt.frontends.torch.pi05_rtx_sm90", "Pi05TorchFrontendRtxSm90"),
     ("pi05", "torch", "amd_cdna4"):
         ("flash_rt.amd.frontends.torch.pi05", "Pi05TorchFrontendAmd"),
     ("pi05", "torch", "amd_cdna3"):
         ("flash_rt.amd.frontends.torch.pi05", "Pi05TorchFrontendAmd"),
+    ("pi05", "torch", "amd_rdna3"):
+        ("flash_rt.amd.frontends.torch.pi05_rdna",
+         "Pi05TorchFrontendAmdRdna"),
     ("pi05", "torch", "amd_rdna35"):
-        ("flash_rt.amd.frontends.torch.pi05_rdna35",
-         "Pi05TorchFrontendAmdRdna35"),
+        ("flash_rt.amd.frontends.torch.pi05_rdna",
+         "Pi05TorchFrontendAmdRdna"),
+    ("pi05", "torch", "amd_rdna4"):
+        ("flash_rt.amd.frontends.torch.pi05_rdna",
+         "Pi05TorchFrontendAmdRdna"),
     ("pi05", "torch", "npu"):
         ("flash_rt.npu.frontends.torch.pi05", "Pi05TorchFrontendNpu"),
+    ("pi05", "torch", "apple_mps"):
+        ("flash_rt.frontends.torch.pi05_mps", "Pi05TorchFrontendMps"),
     ("pi05", "torch", "rtx_sm89"):
         ("flash_rt.frontends.torch.pi05_rtx", "Pi05TorchFrontendRtx"),
     ("pi05", "jax", "thor"):
@@ -158,6 +239,10 @@ _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
     ("pi0", "jax", "rtx_sm89"):
         ("flash_rt.frontends.jax.pi0_rtx", "Pi0JaxFrontendRtx"),
 
+    # ── X-VLA (Florence-2 DaViT + BART + soft-prompted flow matching) ──
+    ("xvla", "torch", "rtx_sm120"):
+        ("flash_rt.frontends.torch.xvla_rtx", "XVLATorchFrontendRtx"),
+
     # ── Hy-Embodied-0.5-VLA (HunYuan MoT dual-tower + flow matching) ──
     ("hyvla", "torch", "thor"):
         ("flash_rt.frontends.torch.hyvla_thor", "HyVLATorchFrontendThor"),
@@ -172,6 +257,11 @@ _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
     ("groot", "torch", "rtx_sm120"):
         ("flash_rt.frontends.torch.groot_rtx", "GrootTorchFrontendRtx"),
 
+    # ── GROOT N1.5 (RTX 4090; FP8 default, BF16 with use_fp8=False) ──
+    ("groot_n15", "torch", "rtx_sm89"):
+        ("flash_rt.frontends.torch.groot_n15_rtx_sm89",
+         "GrootN15TorchFrontendRtxSm89"),
+
     # ── GROOT N1.7 ──
     ("groot_n17", "torch", "thor"):
         ("flash_rt.frontends.torch.groot_n17_thor_fp8",
@@ -182,14 +272,35 @@ _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
     ("groot_n17", "torch", "rtx_sm89"):
         ("flash_rt.frontends.torch.groot_n17_rtx_sm89",
          "GrootN17TorchFrontendRtxSm89"),
+    # Jetson Orin (SM87, Ampere): no FP8/FP4 tensor cores, so the Thor/RTX FP8
+    # tiers have nothing to run on. BF16 backbone + BF16 DiT, with FA2
+    # fwd_bf16_causal for the truncated LLM (native GQA, no head expansion).
+    # See docs/groot_n17_orin_sm87.md.
+    ("groot_n17", "torch", "rtx_sm87"):
+        ("flash_rt.frontends.torch.groot_n17_orin",
+         "GrootN17TorchFrontendOrin"),
     ("groot_n17", "torch", "npu"):
         ("flash_rt.npu.frontends.torch.groot_n17", "GrootN17TorchFrontendNpu"),
+    ("groot_n17", "torch", "amd_rdna3"):
+        ("flash_rt.amd.frontends.torch.groot_n17_rdna", "GrootN17TorchFrontendAmdRdna"),
+    ("groot_n17", "torch", "amd_rdna35"):
+        ("flash_rt.amd.frontends.torch.groot_n17_rdna", "GrootN17TorchFrontendAmdRdna"),
+    ("groot_n17", "torch", "amd_rdna4"):
+        ("flash_rt.amd.frontends.torch.groot_n17_rdna", "GrootN17TorchFrontendAmdRdna"),
     ("groot_n17", "torch", "amd_cdna4"):
         ("flash_rt.amd.frontends.torch.groot_n17",
          "GrootN17TorchFrontendAmd"),
     ("groot_n17", "torch", "amd_cdna3"):
         ("flash_rt.amd.frontends.torch.groot_n17",
          "GrootN17TorchFrontendAmd"),
+
+    # ── LingBot-VLA-v2 (Qwen3-VL + MoE action expert) ──
+    ("lingbot_vla_v2", "torch", "amd_rdna3"):
+        ("flash_rt.amd.frontends.torch.lingbot_vla_v2_rdna", "LingbotVlaV2TorchFrontendAmdRdna"),
+    ("lingbot_vla_v2", "torch", "amd_rdna35"):
+        ("flash_rt.amd.frontends.torch.lingbot_vla_v2_rdna", "LingbotVlaV2TorchFrontendAmdRdna"),
+    ("lingbot_vla_v2", "torch", "amd_rdna4"):
+        ("flash_rt.amd.frontends.torch.lingbot_vla_v2_rdna", "LingbotVlaV2TorchFrontendAmdRdna"),
 
     # ── Motus (Wan2.2 + Qwen-VL + action/understanding experts) ──
     # RTX 5090 path only for now. Motus uses a bundle-based E2E contract
@@ -208,6 +319,18 @@ _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
     # ── Cosmos3-Nano text2video FP8 denoise (RTX SM120 only) ──
     ("cosmos3_video", "torch", "rtx_sm120"):
         ("flash_rt.frontends.torch.cosmos3_video_rtx", "Cosmos3VideoTorchFrontendRtx"),
+
+    # ── Qwen3-4B dense text (HuggingFace Qwen/Qwen3-4B, BF16) ──
+    # Batch-1 prefill -> logits, not VLA: discovery only, constructed
+    # directly. One layer sequence (models/qwen3/prefill_bf16.py), one
+    # frontend per validated target: FA2 on SM120 and SM89, FA4 on Thor. See
+    # docs/qwen3_4b_bf16.md.
+    ("qwen3_4b", "torch", "rtx_sm120"):
+        ("flash_rt.frontends.torch.qwen3_4b_rtx", "Qwen3_4BTorchFrontendRtx"),
+    ("qwen3_4b", "torch", "rtx_sm89"):
+        ("flash_rt.frontends.torch.qwen3_4b_rtx", "Qwen3_4BTorchFrontendRtxSm89"),
+    ("qwen3_4b", "torch", "thor"):
+        ("flash_rt.frontends.torch.qwen3_4b_thor", "Qwen3_4BTorchFrontendThor"),
 
     # ── Qwen3-VL (multimodal Qwen3-VL-8B, NVFP4 + FP8 paths) ──
     # VLM with chat-style API (generate(messages) -> str), not VLA
@@ -257,6 +380,17 @@ _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
     ("cosmos3_edge", "torch", "thor"):
         ("flash_rt.frontends.torch.cosmos3_edge_thor", "Cosmos3EdgeTorchFrontendThor"),
 
+    # ── Alpamayo 1.5 (reasoning driving VLA, Thor only) ──
+    # Multi-camera + ego-history inputs and trajectory + reasoning outputs, so
+    # it is constructed directly rather than through load_model's VLAModel
+    # wrapper. Requires -DFLASHRT_ENABLE_ALPAMAYO15=ON; see docs/alpamayo15_thor.md.
+    ("alpamayo15", "torch", "thor"):
+        ("flash_rt.frontends.torch.alpamayo15_thor", "Alpamayo15TorchFrontendThor"),
+    # FlashDrive's streaming / DFlash / W4A8 rollout of Alpamayo 1.5 (z-lab checkpoints) on FlashRT kernels;
+    # needs the flashdrive package. See docs/alpamayo15_flashdrive_thor.md.
+    ("alpamayo15_flashdrive", "torch", "thor"):
+        ("flash_rt.frontends.torch.alpamayo15_flashdrive_thor", "Alpamayo15FlashDriveTorchFrontendThor"),
+
     # ── Nex-N2-mini / Qwen3.6-35B-A3B (qwen3_5_moe) ──
     # Text LLM, not a VLA: GDN linear-attn + full-attn-every-4th + 256-expert
     # NVFP4 MoE. Registered here for discoverability / resolve_pipeline_class,
@@ -279,6 +413,12 @@ _PIPELINE_MAP: dict[tuple[str, str, str], tuple[str, str]] = {
     ("qwen36_moe", "torch", "thor"):
         ("flash_rt.frontends.torch.qwen36_moe",
          "Qwen36MoeTextFrontend"),
+    # The MLX affine int4 export (mlx-community/Qwen3.6-35B-A3B-4bit) on Apple
+    # Silicon through the native Metal plan (no torch at runtime): constructed
+    # directly (see flash_rt/api.py and docs/qwen36_moe_apple_usage.md).
+    ("qwen36_moe", "torch", "apple_mps"):
+        ("flash_rt.frontends.torch.qwen36_moe_mps",
+         "Qwen36MoeTorchFrontendMps"),
 
     # ── Pi0-FAST ── (SM120 runtime fork inside pipeline, no AttentionBackend protocol.)
     ("pi0fast", "torch", "thor"):
@@ -301,6 +441,16 @@ _SM87_ALLOWED = {
     ("chameleon", "torch", "rtx_sm87"),
     ("qwen3_vl", "torch", "rtx_sm87"),
     ("hyvla", "torch", "rtx_sm87"),
+    ("groot_n17", "torch", "rtx_sm87"),
+}
+
+# (config, framework, "rtx_sm90") keys supported on H100. Hopper reports
+# compute capability 9.0, which every "SM >= 89" FP8 probe accepts, so a
+# frontend written for Ada or Blackwell would start here and fail (or run
+# unvalidated kernels) at its first FP8 launch. Only frontends with a
+# pipeline validated on SM90 resolve.
+_SM90_ALLOWED = {
+    ("pi05", "torch", "rtx_sm90"),
 }
 
 
@@ -315,6 +465,13 @@ def resolve_pipeline_class(config: str, framework: str, arch: str):
         supported = sorted({c for (c, f, _) in _SM87_ALLOWED if f == framework})
         raise RuntimeError(
             "FlashRT: Jetson Orin SM87 supports the following configs with "
+            f"framework={framework!r}: {supported}. "
+            f"config={config!r} is not supported yet."
+        )
+    if arch == "rtx_sm90" and key not in _SM90_ALLOWED:
+        supported = sorted({c for (c, f, _) in _SM90_ALLOWED if f == framework})
+        raise RuntimeError(
+            "FlashRT: SM90 (H100) supports the following configs with "
             f"framework={framework!r}: {supported}. "
             f"config={config!r} is not supported yet."
         )

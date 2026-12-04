@@ -32,6 +32,7 @@ def _detect_with(monkeypatch, *, torch_npu_importable, npu_available,
 
     monkeypatch.setattr(torch, "npu", _FakeNpu(npu_available), raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_available)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
     real_import = builtins.__import__
 
     def fake_import(name, *args, **kwargs):
@@ -63,7 +64,7 @@ def test_absent_torch_npu_falls_through_rather_than_raising(monkeypatch):
     pytest.importorskip("torch")
     detect = _detect_with(monkeypatch, torch_npu_importable=False,
                           npu_available=False, cuda_available=False)
-    with pytest.raises(RuntimeError, match="CUDA- or ROCm-capable"):
+    with pytest.raises(RuntimeError, match="accelerator"):
         detect()
 
 
@@ -71,7 +72,7 @@ def test_installed_torch_npu_with_no_device_does_not_claim_the_box(monkeypatch):
     pytest.importorskip("torch")
     detect = _detect_with(monkeypatch, torch_npu_importable=True,
                           npu_available=False, cuda_available=False)
-    with pytest.raises(RuntimeError, match="CUDA- or ROCm-capable"):
+    with pytest.raises(RuntimeError, match="accelerator"):
         detect()
 
 
@@ -254,8 +255,8 @@ def test_a_named_tier_is_refused_on_the_backends_that_do_not_read_it(arch, tier)
     reworked."""
     from flash_rt.api import load_model
 
-    with pytest.raises(ValueError, match="Ascend NPU backend only"):
-        load_model("unused", hardware=arch, precision=tier)
+    with pytest.raises(ValueError, match="precision=.*is unavailable"):
+        load_model("unused", config="pi0", hardware=arch, precision=tier)
 
 
 def test_auto_leaves_every_other_backend_exactly_as_it_was():

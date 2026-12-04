@@ -29,6 +29,7 @@
 #include "cutlass/util/packed_stride.hpp"
 
 #include "sm120_silu_mul_blockscale_visitor.hpp"
+#include "../../kernels/pdl_launch.cuh"
 
 #include <cstdio>
 #include <mutex>
@@ -182,7 +183,8 @@ void fp4_w4a16_dual_gemm_silu_fp4out_sm120(
     int M, int N, int K,
     float alpha_gate,
     float alpha_up,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    bool ceil_sf)
 {
   using StrideA = typename Gemm::GemmKernel::StrideA;
   using StrideB = typename Gemm::GemmKernel::StrideB;
@@ -225,6 +227,7 @@ void fp4_w4a16_dual_gemm_silu_fp4out_sm120(
   args.epilogue.thread.norm_constant_ptr = norm_const_dev;
   args.epilogue.thread.alpha_gate = alpha_gate;
   args.epilogue.thread.alpha_up = alpha_up;
+  args.epilogue.thread.ceil_sf = ceil_sf ? 1 : 0;
 
   Gemm gemm;
   size_t ws_size = Gemm::get_workspace_size(args);
@@ -243,7 +246,7 @@ void fp4_w4a16_dual_gemm_silu_fp4out_sm120(
         "M=%d N=%d K=%d status=%d\n", M, N, K, int(status));
     return;
   }
-  status = gemm.run(stream);
+  status = gemm.run(stream, nullptr, flash_rt::pdl::enabled());
   if (status != cutlass::Status::kSuccess) {
     std::fprintf(stderr,
         "[fp4_w4a16_dual_gemm_silu_fp4out_sm120] run FAIL status=%d\n",

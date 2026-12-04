@@ -45,7 +45,7 @@ def _amd_cdna_ext_importable() -> bool:
     try:
         from flash_rt.amd import flash_rt_amd_kernels
 
-        return flash_rt_amd_kernels.build_info().get("backend") != "rdna35"
+        return flash_rt_amd_kernels.build_info().get("backend") != "rdna"
     except ImportError:
         return False
 
@@ -134,7 +134,7 @@ def test_detect_arch_maps_gfx942_to_amd_cdna3(monkeypatch, gcn):
 
 @pytest.mark.parametrize("gcn", [
     "gfx90a",                   # MI200
-    "gfx1100",                  # RDNA3
+    "gfx11000",                 # RDNA3 prefix trap
     "gfx9500",                  # prefix trap: startswith() would wrongly pass
 ])
 def test_detect_arch_refuses_unregistered_rocm(monkeypatch, gcn):

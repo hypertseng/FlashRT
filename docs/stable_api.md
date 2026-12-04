@@ -19,6 +19,13 @@ flash_rt.load_model    # → VLAModel
 flash_rt.VLAModel      # inference wrapper
 ```
 
+Text-only Flint is an opt-in, model-specific entry point:
+`flash_rt.frontends.torch.flint_rtx.FlintTorchFrontendRtx`. It supports torch on
+SM120 with the official NVFP4 GGUF, batch 1 and greedy decoding. It is outside
+the VLA `load_model` / `predict` surface; `config="flint"` raises with a pointer
+to the direct frontend. See [Flint usage](flint_usage.md). Existing stable
+signatures and routing defaults are unchanged.
+
 ### `flash_rt.load_model(...)`
 
 ```python
@@ -29,13 +36,13 @@ def load_model(
     autotune: int = 3,              # 0=off, 3=default, 5+=thorough
     recalibrate: bool = False,
     weight_cache: bool = True,      # JAX only
-    config: str = "pi05",           # "pi05" | "pi0" | "groot" | "groot_n17" | "pi0fast" | "motus" | "wan22_ti2v_5b" | "cosmos3_video" | "cosmos3_edge" | "chameleon" | "hyvla"
+    config: str = "pi05",           # "pi05" | "pi0" | "groot" | "groot_n15" | "groot_n17" | "pi0fast" | "motus" | "wan22_ti2v_5b" | "cosmos3_video" | "cosmos3_edge" | "chameleon" | "hyvla" | "xvla" | "lawam" | "molmoact2" | "dm05" | "vla_jepa"
     device=None,                    # reserved
     # Pi0-FAST-specific:
     decode_cuda_graph: bool = False,
     decode_graph_steps: int = 80,
     max_decode_steps: int = 256,
-    hardware: str = "auto",         # "auto" | "thor" | "rtx_sm120" | "rtx_sm89" | "rtx_sm87" | "amd_cdna4" | "amd_rdna35"
+    hardware: str = "auto",         # "auto" | "thor" | "rtx_sm120" | "rtx_sm89" | "rtx_sm87" | "rtx_sm90" | "amd_cdna4" | "amd_rdna3" | "amd_rdna35" | "amd_rdna4" | "apple_mps"
     # GROOT-specific:
     embodiment_tag: str | None = None,
     action_horizon: int | None = None,
@@ -62,15 +69,21 @@ def load_model(
     use_fp8: bool = True,
     # Pi0.5 torch RTX SM120/SM89 opt-in:
     use_fp16: bool = False,
-    # Robot output schema (RDNA Pi0.5 / Jetson Pi):
+    precision: str = "auto",        # Backend-specific: "auto" | "bf16" | "int8" | "fp8"
+    # X-VLA torch RTX only:
+    xvla_precision: str = "nvfp4",  # "nvfp4" | "fp8" | "bf16"
+    # Robot output schema (Apple/RDNA Pi0.5 / Jetson Pi):
     action_dim: int | None = None,
+    # Keyword-only, GR00T N1.7 RDNA input and graph controls:
+    fuse_image_embeds: bool | None = None,
+    use_backbone_graph: bool | None = None,
 ) -> VLAModel
 ```
 
 Returns a `VLAModel` wrapping the appropriate frontend for the detected
 (or explicitly specified) GPU architecture.
 
-- `action_dim` declares the robot output width for RDNA Pi0.5 (1..32).
+- `action_dim` declares the robot output width for Apple/RDNA Pi0.5 (1..32).
   If omitted, this backend requires `output_action_dim` in checkpoint
   `config.json`; it never infers padding from constant normalization statistics.
   Constant final action channels are retained. Other existing hardware routes
@@ -137,6 +150,22 @@ Returns a `VLAModel` wrapping the appropriate frontend for the detected
   `calibrate` / `infer` with both `state_prompt_mode` graphs; the RL and
   CFG-batched extensions raise `NotImplementedError`. Build and usage:
   `docs/deployment_amd.md`.
+- `hardware="apple_mps"` (auto-detected on Apple Silicon when MPS is
+  available and CUDA/Ascend are unavailable) supports only `config="pi05"`,
+  `framework="torch"`. Execution is BF16 eager with `precision="auto"` or
+  `precision="bf16"`; the historical `use_fp8=True` default emits a warning
+  and selects BF16. Explicit FP8/INT8 precision, FP4, FP16 and FA4 requests
+  raise. This route requires no CUDA/HIP extension, calibration or graph
+  capture; `autotune` has no effect and `cache_frames` must be 1 (or `None`).
+  The eager route uses exact prompt lengths, so fixed state-prompt graph
+  options raise. The separately enabled experimental native Metal plan can
+  reuse bounded prompt storage across length changes; see the deployment guide.
+  Images must be two or three RGB uint8 arrays of shape `(224, 224, 3)`;
+  state supplied to `predict()`/`set_prompt()` must already be normalized
+  with the checkpoint's state statistics. Set `action_dim` or declare
+  `output_action_dim` in checkpoint `config.json`. Setup, real-input smoke
+  results and the limitations of the CPU comparison are documented in
+  [Apple deployment](deployment_apple.md).
 - `use_fp8=False` disables FP8 where the selected frontend exposes a
   BF16 fallback; unsupported frontends ignore it. GROOT N1.7 on RTX/Thor
   is stricter: the default route is FP8, and `use_fp8=False` alone
@@ -169,8 +198,18 @@ Returns a `VLAModel` wrapping the appropriate frontend for the detected
   establishes the end-to-end reference; the fixture-backed FlashRT backend
   validates and benchmarks the optimized denoise boundary. See
   `docs/cosmos3_edge_thor.md`.
+- `config="groot_n15"` is registered for `framework="torch"` on
+  `hardware="rtx_sm89"` only, as FlashRT kernels in one CUDA graph per prompt
+  length: FP8 by default, BF16 (the reference's algorithms) with
+  `use_fp8=False`. It needs `flash_rt_kernels`, `flash_rt_fa2` and
+  `flash_rt_groot_n15` (`-DFLASHRT_ENABLE_GROOT_N15=ON`) and the upstream
+  Isaac-GR00T `gr00t` package for the observation / action transforms (set
+  `$GROOT_N15_ROOT` and `$GROOT_N15_DATA_CONFIG`, or pass
+  `groot_root=` / `data_config=` to the frontend); `predict(...)` returns the
+  GR00T per-key action dict. See `docs/groot_n15_rtx_sm89.md`.
 - `config="groot_n17"` is registered for `framework="torch"` on
-  `hardware in {"thor", "rtx_sm120", "rtx_sm89", "amd_cdna4", "npu"}`. On RTX,
+  `hardware in {"thor", "rtx_sm120", "rtx_sm89", "rtx_sm87", "amd_cdna3",
+  "amd_cdna4", "amd_rdna3", "amd_rdna35", "amd_rdna4", "npu"}`. On RTX,
   `rtx_sm120` resolves through the historical shared RTX registration and
   `load_model()` refines that default route to the FP8 production
   frontend; `rtx_sm89` resolves directly to its dedicated SM89 frontend.
@@ -184,6 +223,35 @@ Returns a `VLAModel` wrapping the appropriate frontend for the detected
   caller, so it is driven through `model.pipeline` —
   `set_prompt(aux=...)`, `normalize_state`, `infer`,
   `denormalize_action` — rather than through `VLAModel.predict`.
+  RDNA (`gfx1100`, `gfx1151`, `gfx1201`) runs BF16. As with other RDNA models,
+  `load_model` converts `use_fp8=True` (including the loader default) to BF16
+  with a warning; pass `use_fp8=False` to select it explicitly. FP4/FP16 requests
+  fail before backend loading. Direct RDNA frontend construction rejects FP8.
+  Its default `fuse_image_embeds=False` accepts the existing projected
+  observation bundle (`pixel_features`, `llm_input_embeds`, `grid_thw`,
+  `visual_pos_masks`, `rope_cos`, `rope_sin`). Explicit
+  `fuse_image_embeds=True` selects Orin's raw-patch/token-ID contract and
+  enables `infer(state_normalized, frames=...)`. Extra dictionary fields never
+  select a different mode. Projected inputs include model computation performed
+  by the caller and must match the checkpoint and observation.
+  `load_model(fuse_image_embeds=None, use_backbone_graph=None)` preserves
+  frontend defaults. On RDNA, fusion defaults off and backbone graphs default
+  on. Explicit values must be bools and are supported only for N1.7 torch on
+  RDNA; other routes retain their existing construction interfaces.
+  `use_dit_graph` remains an independent inference argument. RDNA provides an
+  optional processor-only `prepare_observation` helper and `set_hf_processor`
+  injection for offline use.
+  `frames` accepts ordered RGB uint8 arrays/tensors or a sequence of images,
+  including every history frame in time-then-camera order. It cannot accompany
+  `aux['pixel_values']` and does not replace prompt setup or state normalization.
+  `flash_rt.amd.frontends.torch.groot_n17_rdna.frames_from_observation(observation,
+  camera_order)` packs batch-one video arrays in this order; use the checkpoint's
+  video modality keys for `camera_order`.
+  RDNA uses the checkpoint's official host image transforms, including
+  non-square images; device frames incur a host transfer. Processing stays
+  outside the HIP graph. Input/output semantics remain the normalized-state
+  `infer` and explicit physical action decoding workflow.
+  See [AMD GR00T deployment](deployment_amd_groot_n17.md#gr00t-n17-bf16-on-amd-rdna).
 - `config="chameleon"` is a chat-style VLM and is not served through
   `load_model`'s VLA wrapper. Calling `load_model(config="chameleon")`
   raises `NotImplementedError` with direct-construction instructions.
@@ -200,6 +268,40 @@ Returns a `VLAModel` wrapping the appropriate frontend for the detected
   `use_fp4_expert=True` promotes the expert tower to NVFP4 (opt-in,
   below the 0.999 precision gate). See `docs/hyvla05_thor_sm110.md`,
   `docs/hyvla05_orin_sm87.md`, and `docs/hyvla05_rtx_sm120.md`.
+- `config="xvla"` (`lerobot/xvla-libero`) is registered for
+  `framework="torch"` on `hardware="rtx_sm120"` (the detected arch for
+  SM120 and SM121).
+  `xvla_precision` selects `"nvfp4"` (default), `"fp8"`, or `"bf16"` for
+  the action transformer and encoder; the DaViT tower runs NVFP4 W4A4.
+  `predict(images, prompt, state)` is supported; `num_views=2` (or 3 when
+  the caller includes the configured empty slot). See
+  `docs/xvla_rtx_sm120.md`.
+- `config="molmoact2"` (allenai MolmoAct2) is registered for
+  `framework="torch"` on `hardware="rtx_sm120"` (SM120/SM121). It is not
+  served through the `predict(images, prompt)` wrapper: every call carries
+  the 14-dim robot state, and the graph must be calibrated on real
+  observations before capture. Calling `load_model(config="molmoact2")`
+  raises `NotImplementedError` with direct-construction instructions
+  (`MolmoAct2TorchFrontendRtx`; `set_prompt`, `calibrate`,
+  `record_infer_graph`, `infer`). Requires
+  `-DFLASHRT_ENABLE_MOLMOACT2=ON`. See `docs/molmoact2_usage.md`.
+
+### Pi0.5 Thor BF16
+
+Jetson AGX Thor (SM110) has an opt-in BF16/FP32 mode for the OpenPI Pi0.5
+LIBERO PyTorch checkpoint. The mode accepts one `224 × 224` RGB `uint8` image,
+a text-only prompt, and returns a `10 × 7` action chunk. Build with
+`-DFLASHRT_ENABLE_PI05_THOR_BF16=ON` and pass `precision="bf16"`, `num_views=1`,
+and `use_fp8=False`. See the [single-view Thor guide](pi05_thor_bf16.md).
+
+### Pi0.5 SM90 (H100)
+
+`config="pi05", framework="torch"` resolves on H100 (`hardware="rtx_sm90"`,
+compute capability 9.0) to `Pi05TorchFrontendRtxSm90`, the RTX frontend bound
+to its BF16 pipeline. BF16 is the only tier: `load_model` turns `use_fp8`
+(its default) off with a warning and raises on the FP4, FP16 and FA4
+options; every other config raises at resolution. See
+[Pi0.5 on SM90](pi05_sm90.md).
 
 ### Pi0.5 optimized Thor decoder
 
@@ -260,6 +362,19 @@ class VLAModel:
   graph before the action graph. Fresh inputs must retain the `grid_thw`, visual
   mask, RoPE tables, and tensor shapes established by `set_prompt()`. Omitting
   `aux` reuses the eager backbone features without capturing the optional graph.
+
+  RDNA accepts the same `num_inference_timesteps`, `action_horizon`,
+  `num_timestep_buckets`, `initial_noise`, and `use_dit_graph` keywords.
+  Omitted schedule values use checkpoint/construction defaults; explicit
+  positive values reconfigure the schedule and invalidate affected graphs.
+  `action_horizon` cannot exceed the checkpoint horizon. Omitting `aux` reuses
+  the most recently supplied observation (initially the setup observation).
+  Supply fresh aux for every new camera observation. `use_dit_graph=False`
+  disables DiT capture; the backbone may still use its graph. The RDNA
+  frontend's `use_backbone_graph` constructor flag controls that stage;
+  `use_graph=False` on `infer` selects fully eager execution. The default fresh
+  observation path captures both stages in one graph. Frontend `predict` is
+  an alias of normalized-state `infer`, as on CUDA/CDNA.
 
 - `predict(images, prompt, state)` — run one inference step.
   `images`: list of `(224,224,3)` uint8 numpy arrays, or a dict with
@@ -336,9 +451,11 @@ from flash_rt.hardware import detect_arch, resolve_pipeline_class
 
 ### `detect_arch() -> str`
 
-Returns `"thor"`, `"rtx_sm120"`, `"rtx_sm89"`, or `"rtx_sm87"` based on
-the current CUDA device's compute capability. SM87 is currently supported
-only for `config="pi05", framework="torch"`.
+Returns `"thor"`, `"rtx_sm120"`, `"rtx_sm89"`, `"rtx_sm87"`, or
+`"rtx_sm90"` based on the current CUDA device's compute capability. SM87
+is currently supported only for `config="pi05", framework="torch"`. SM90
+(H100) resolves `config="pi05", framework="torch"` alone, on BF16; see
+`docs/pi05_sm90.md`.
 
 ### `resolve_pipeline_class(config, framework, arch)`
 
@@ -347,7 +464,8 @@ Lazily imports and returns the concrete frontend class for the given
 Motus beta is registered for `(config="motus", framework="torch",
 arch="rtx_sm120")`.
 GROOT N1.7 is registered for `(config="groot_n17", framework="torch",
-arch in {"thor", "rtx_sm120", "rtx_sm89", "amd_cdna4", "npu"})`. On RTX, `rtx_sm120`
+arch in {"thor", "rtx_sm120", "rtx_sm89", "rtx_sm87", "amd_cdna3",
+"amd_cdna4", "amd_rdna3", "amd_rdna35", "amd_rdna4", "npu"})`. On RTX, `rtx_sm120`
 keeps the shared-base registration and `load_model()` refines that
 resolved class to the FP8 default or the explicit RTX reference frontend
 based on `use_fp8` / `use_fp16`; `rtx_sm89` resolves directly to the
@@ -358,6 +476,9 @@ Chameleon-7B is registered for `(config="chameleon", framework="torch",
 arch in {"rtx_sm87", "thor"})`.
 Hy-Embodied-0.5-VLA is registered for `(config="hyvla",
 framework="torch", arch in {"thor", "rtx_sm87", "rtx_sm120"})`.
+VLA-JEPA is registered for `(config="vla_jepa", framework="torch",
+arch="rtx_sm120")` for discovery; `load_model` raises an explicit redirect
+to `VlaJepaTorchFrontendRtx` (per-call state and real-data calibration).
 
 ### `_PIPELINE_MAP`
 
@@ -533,10 +654,11 @@ chunk from index zero. See `docs/vlash.md`.
 
 ### `flash_rt.flash_rt_fa2`
 
-Vendored Flash-Attention 2 v2.7.4.post1 (forward only, fp16 + bf16,
-SM80-family SASS). Binary name pattern:
+Vendored Flash-Attention 2 v2.7.4.post1 (forward only, fp16 + bf16, the
+SM80-family source instantiations). Binary name pattern:
 `flash_rt_fa2.cpython-<abi>.so`, ~135 MB. Only built when
-`GPU_ARCH ∈ {80, 86, 87, 89, 120}`. Exposes:
+`GPU_ARCH ∈ {80, 86, 87, 89, 90, 120, 121}`, and on 110 with
+`-DFLASHRT_ENABLE_THOR_FA2=ON`. Exposes:
 
 ```python
 flash_rt_fa2.fwd_fp16(
@@ -720,6 +842,90 @@ When adding a new model or kernel, read these in order:
    patterns, what does and does not fuse, and the catalog of failed
    optimizations (OPT-3 / OPT-5 / v1.5-B2 / v1.5-B4) to avoid.
 
+
+### DM05-LIBERO on RTX SM120
+
+`load_model(checkpoint, config="dm05", framework="torch", hardware="rtx_sm120",
+use_fp4=True, num_views=2)` selects the DM05 frontend and its mixed NVFP4/FP8/INT8
+tier. Existing model defaults are unchanged. DM05 requires its external model
+distribution for loading and IO transforms, and `FLASHRT_ENABLE_DM05=ON` for kernels.
+
+Before `predict(images, prompt=..., state=...)`, load calibrated scales through
+`model.pipeline.load_calibration_state(state_or_path)`, or call
+`model.calibrate(observations, percentile=100.0)` with representative real data.
+The frontend consumes the model package; it does not replace runtime methods.
+LIBERO outputs are `(10, 7)`. Other hardware/frameworks and unimplemented precision
+requests fail explicitly. Full-action numerical and gripper-decision validation
+remains required; see [DM05 validation](dm05_sm120.md#complete-action-validation).
+
+### LaWAM on RTX SM120
+
+`load_model(checkpoint, config="lawam", framework="torch", hardware="rtx_sm120")`
+selects `LawamTorchFrontendRtx` for the LeRobot LaWAM checkpoint; it needs
+`FLASHRT_ENABLE_LAWAM=ON` for `flash_rt_lawam`. `predict([primary, wrist],
+prompt=task)` takes two uint8 256x256 RGB views and returns the unnormalized
+`(action_horizon, 7)` chunk; `infer(frames, noise=...)` accepts the initial flow
+sample for reproducible comparisons. Other hardware/frameworks fail explicitly.
+Precision tiers and validation: [LaWAM on RTX SM120](lawam_rtx.md).
+
+### VLA-JEPA (LeRobot) on RTX SM120
+
+`load_model(checkpoint, config="vla_jepa", framework="torch", hardware="rtx_sm120")`
+raises an explicit redirect: the policy takes the 8-dim robot state on every
+call and its NVFP4 block/layer selection is calibrated on real observations
+before capture, so it is constructed directly as
+`VlaJepaTorchFrontendRtx`. It is registered in `_PIPELINE_MAP` for discovery.
+The model-specific preprocessing kernels require `-DFLASHRT_ENABLE_VLA_JEPA=ON`.
+Other hardware, frameworks and precision tiers outside the documented RTX
+SM120/SM121 path fail explicitly. See [VLA-JEPA usage](vla_jepa_rtx.md).
+
+## Alpamayo trajectory frontends
+
+Alpamayo produces trajectories and reasoning from camera frames and ego history,
+not VLAModel.predict(images). load_model(config="alpamayo15") and
+load_model(config="alpamayo15_flashdrive") raise an explicit redirect to their
+dedicated Thor frontends. Existing model routes and predict signatures are
+unchanged. See [the consolidated guide](alpamayo15.md) for imports, checkpoint
+selection, reset behavior and four-arm reproduction.
+
+## Higgs Audio v3 TTS
+
+Higgs uses its TTS-specific frontend rather than the VLA `predict()` contract:
+
+```python
+from flash_rt.models.higgs_audio_v3 import create_frontend
+
+fe = create_frontend("/path/to/higgs-tts-3-4b", fp8=False)
+codes = fe.predict("Hello.")                  # CPU int64 [frames, 8]
+waveform = fe.synthesize(codes)                # CPU float32 mono, 24 kHz
+waveform = fe.generate("Hello.", temperature=1.0, seed=1234)
+for packet in fe.generate_stream("Hello."):
+    consume(packet)
+```
+
+`hardware="auto"` preserves the CUDA constructor and selects the RDNA frontend
+on ROCm. Explicit RDNA targets are `amd_rdna3`, `amd_rdna35` and `amd_rdna4`.
+RDNA constructor defaults include `device="cuda:0"`, `max_seq=2048`,
+`max_new_frames=1024`, `max_prefill_tokens=512`, `alloc_own_forward_buffers=True`
+and `fp8=None`. Auto precision selects native FP8 W8A8 on supported RDNA4 and
+BF16 otherwise; unsupported explicit FP8 warns and falls back to BF16.
+
+Both frontends preserve `temperature=0.0` (greedy) and optional `seed` on
+`predict`, `decode_stream`, `generate` and `generate_stream`. A
+`temperature > 1e-5` selects native full-vocabulary categorical sampling. The same
+seed is repeatable within a fixed precision and algorithm selection, not a
+promise of cross-device identical generation.
+
+Streaming defaults to `first_chunk=8, chunk=25, ctx=8, holdback=8`. It waits for
+right context, decodes overlapping codec windows and trims output to committed
+frames. Native generation retains delayed-codebook EOC winddown and the
+repeated-code guard. `max_new_frames` bounds delayed rows; RDNA also stops before
+exceeding `max_seq`. RDNA's `last_finish_reason` reports `eoc`, `repeated_code`,
+`max_new_frames` or `max_seq`. Serialize requests to each frontend; validated
+resident prefix KV can be reused with `prefill(..., cached_tokens=...)` or
+`generate_stream(..., system=...)`.
+
+See [RDNA setup and usage](deployment_amd_higgs_audio_v3.md).
 
 ## RTX Pi0.5 request-level Prefix RTC
 
