@@ -2751,6 +2751,11 @@ class Pi05TorchFrontendThor:
             'Se': Se, 'D': De, 'H': He, 'NH': NHe, 'HD': HDe,
             'L': Le, 'total_keys': total_keys,
         }
+        fp4_state_builder = getattr(self, '_build_encoder_b2_fp4_state', None)
+        if fp4_state_builder is not None:
+            fp4_state = fp4_state_builder(B, Se)
+            if fp4_state is not None:
+                enc_weights_b2['fp4_ffn'] = fp4_state
 
         ae_bufs_b2 = {
             'noise':   self._g_noise_b2.data_ptr(),
@@ -2942,6 +2947,11 @@ class Pi05TorchFrontendThor:
             'Se': Se, 'D': De, 'H': He, 'NH': NHe, 'HD': HDe,
             'L': Le, 'total_keys': total_keys,
         }
+        fp4_state_builder = getattr(self, '_build_encoder_b2_fp4_state', None)
+        if fp4_state_builder is not None:
+            fp4_state = fp4_state_builder(B, Se)
+            if fp4_state is not None:
+                enc_weights_b2['fp4_ffn'] = fp4_state
 
         ae_bufs_b2 = {
             'noise':   self._g_noise_b2.data_ptr(),

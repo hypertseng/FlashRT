@@ -78,6 +78,7 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
                  use_cuda_graph: bool = True, autotune: int = 3,
                  *,
                  use_fp4_encoder_ffn: bool = False,
+                 use_fp4_encoder_ffn_batched: bool = False,
                  use_fp4_decoder: bool = False,
                  fp4_layers: Iterable[int] = (7, 8, 9),
                  use_awq: bool = False,
@@ -100,6 +101,7 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
                  state_prompt_mode: str = "exact",
                  state_prompt_fixed_max_len=None,
                  use_fa4: bool = False,
+                 rtc_prefix_len: int = 0,
                  use_fp4_encoder_attn: bool = False,
                  use_fp4_encoder_attn_qkv: bool = False,
                  use_fp4_siglip_ffn: bool = False,
@@ -120,9 +122,11 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
                          use_fp8=use_fp8,
                          state_prompt_mode=state_prompt_mode,
                          state_prompt_fixed_max_len=state_prompt_fixed_max_len,
-                         use_fa4=use_fa4)
+                         use_fa4=use_fa4,
+                         rtc_prefix_len=rtc_prefix_len)
 
         self.use_fp4_encoder_ffn = bool(use_fp4_encoder_ffn)
+        self.use_fp4_encoder_ffn_batched = bool(use_fp4_encoder_ffn_batched)
         self.use_fp4_decoder = bool(use_fp4_decoder)
         self.use_fp4_encoder_attn = bool(use_fp4_encoder_attn)
         self.use_fp4_encoder_attn_qkv = bool(use_fp4_encoder_attn_qkv)
@@ -134,12 +138,16 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
         self._fp4_siglip_layers = (
             frozenset(fp4_siglip_layers) if fp4_siglip_layers is not None
             else frozenset(range(27)))
-        self._fp4_layers = frozenset(fp4_layers) if self.use_fp4_encoder_ffn else frozenset()
-        self.use_awq = bool(use_awq) and self.use_fp4_encoder_ffn
+        self._fp4_layers = (
+            frozenset(fp4_layers)
+            if self.use_fp4_encoder_ffn or self.use_fp4_encoder_ffn_batched
+            else frozenset()
+        )
+        self.use_awq = bool(use_awq) and bool(self._fp4_layers)
         self.awq_alpha = float(awq_alpha)
         self.awq_calib_iters = int(awq_calib_iters)
         # P1: split-GU 2-GEMM path (eliminates F4 v2; -2.9ms expected)
-        self.use_p1_split_gu = bool(use_p1_split_gu) and self.use_fp4_encoder_ffn
+        self.use_p1_split_gu = bool(use_p1_split_gu) and bool(self._fp4_layers)
         invalid_layers = sorted(
             l for l in self._fp4_layers if l < 0 or l >= self.Le - 1)
         if invalid_layers:
@@ -1332,6 +1340,10 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
             'xn_fp8':  self._ae_xn_fp8.data_ptr(),
             'hid_fp8': self._ae_hid_fp8.data_ptr(),
             'ctx_fp8': self._ae_ctx_fp8.data_ptr(),
+            'rtc_prev_action_chunk': self._rtc_prev_action_chunk.data_ptr(),
+            'rtc_noise_tensor': self._g_noise,
+            'rtc_previous_tensor': self._rtc_prev_action_chunk,
+            'rtc_prefix_mask_tensor': self._rtc_prefix_mask_b1,
         }
         if self.use_fp4_decoder:
             ae_bufs.update({
@@ -1394,7 +1406,8 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
             'S': Sa, 'D': Da, 'H': Ha, 'NH': 8, 'HD': 256,
             'steps': 10, 'layers': La, 'enc_seq': Se,
             'total_keys': total_keys,
-            'fixed_shape': self._fixed_shape_active,
+            'rtc_prefix_len': int(self._rtc_active_prefix_len),
+            'fixed_shape': self._state_prompt_fixed_shape_active,
         }
         if self.use_fp4_decoder:
             ae_dims['fp4_variants'] = self._decoder_fp4_variants
@@ -1406,7 +1419,9 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
                 # Fold the decoder seqused mask into the softmax kernel.
                 self._attn.use_fused_softmax = self.decoder_fused_attn
 
-        fp4_layers = self._fp4_layers
+        fp4_layers = (
+            self._fp4_layers if self.use_fp4_encoder_ffn else frozenset()
+        )
         fp4_weights = self._fp4_weights if fp4_layers else None
         fp4_scratch = self._fp4_scratch_dict if fp4_layers else None
 
@@ -1432,7 +1447,8 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
                     ae_dims, stream=0, attn=self._attn)
             else:
                 decoder_forward(self._ctx, fvk, ae_bufs, ae_weights,
-                                ae_dims, stream=0, attn=self._attn)
+                                ae_dims, stream=0, attn=self._attn,
+                                rtc_prefix_len=int(self._rtc_active_prefix_len))
         torch.cuda.synchronize()
 
         # Capture
@@ -1461,19 +1477,56 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
                     ae_dims, stream=s_int, attn=self._attn)
             else:
                 decoder_forward(self._ctx, fvk, ae_bufs, ae_weights,
-                                ae_dims, stream=s_int, attn=self._attn)
+                                ae_dims, stream=s_int, attn=self._attn,
+                                rtc_prefix_len=int(self._rtc_active_prefix_len))
             self._enc_ae_graph.capture_end()
         torch.cuda.synchronize()
         self._model_runtime_full_graph = None
         self._model_runtime_context_graph = None
         self._model_runtime_decode_only_graph = None
         self._model_runtime_rtc_prefix_graphs = {}
-        self.pipeline._decoder_only_graph = None
         logger.info(
             "Enc+AE CUDA graph captured with encoder FP4 layers=%s, "
             "decoder FP4=%s, P1=%s (Se=%d)",
-            sorted(self._fp4_layers), self.use_fp4_decoder,
+            sorted(fp4_layers), self.use_fp4_decoder,
             self.use_p1_split_gu, Se)
+
+    def _build_encoder_b2_fp4_state(self, B: int, Se: int):
+        if not (
+            getattr(self, 'use_fp4_encoder_ffn', False)
+            or getattr(self, 'use_fp4_encoder_ffn_batched', False)
+        ) or not self._fp4_layers:
+            return None
+        if not getattr(self, '_fp4_batch_active', True):
+            return None
+        if not self.use_p1_split_gu or self.encoder_p1_combiner != 'epilogue_hw':
+            raise RuntimeError(
+                "batched NVFP4 FFN requires use_p1_split_gu=True and "
+                "encoder_p1_combiner='epilogue_hw'")
+        if self.use_awq:
+            raise RuntimeError("batched fused NVFP4 FFN currently requires use_awq=False")
+        if fvk_fp4 is None or not _HAS_FP4:
+            raise RuntimeError("batched NVFP4 FFN requires flash_rt_fp4")
+        if any('gu_il' not in self._fp4_weights.get(l, {}) for l in self._fp4_layers):
+            raise RuntimeError("batched fused NVFP4 FFN requires interleaved GU weights")
+
+        M = int(B) * int(Se)
+        if getattr(self, '_fp4_b2_scratch_M', None) != M:
+            self._fp4_b2_gu_scratch = FP4ActScratch(M, self.De, device='cuda')
+            self._fp4_b2_down_scratch = FP4ActScratch(M, self.He, device='cuda')
+            self._fp4_b2_p1_dummy = torch.zeros(
+                M, self.He, dtype=torch.uint8, device='cuda')
+            self._fp4_b2_scratch_M = M
+
+        return {
+            'layers': frozenset(self._fp4_layers),
+            'weights': self._fp4_weights,
+            'gu_act': self._fp4_b2_gu_scratch,
+            'down_act': self._fp4_b2_down_scratch,
+            'p1_dummy': self._fp4_b2_p1_dummy.data_ptr(),
+            'down_variant': self._fp4_variant_dn,
+            'kernels': fvk_fp4,
+        }
 
     def set_rl_mode(self, *, cfg_enable: bool = True, cfg_beta: float = 1.5,
                     advantage_positive: bool = True) -> None:
@@ -3495,7 +3548,7 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
             "layers": La,
             "enc_seq": Se,
             "total_keys": total_keys,
-            "fixed_shape": self._fixed_shape_active,
+            "fixed_shape": self._state_prompt_fixed_shape_active,
         }
         if self.use_fp4_decoder:
             ae_dims["fp4_variants"] = self._decoder_fp4_variants
@@ -3658,7 +3711,6 @@ class Pi05TorchFrontendThorFP4Optimized(Pi05TorchFrontendThor):
         self._model_runtime_context_graph = None
         self._model_runtime_decode_only_graph = None
         self._model_runtime_rtc_prefix_graphs = {}
-        self.pipeline._decoder_only_graph = None
         logger.info(
             "Enc+AE CUDA graph captured with encoder FP4 layers=%s, decoder FP4=%s, P1=%s (Se=%d)",
             sorted(self._fp4_layers),

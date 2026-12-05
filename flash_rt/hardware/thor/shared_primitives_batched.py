@@ -56,15 +56,24 @@ def _select_encoder_down_gemm(fvk, B: int):
 
 
 def _select_encoder_ffn_m_tile(B: int, Se: int) -> int:
-    """Select an empirically screened FFN row tile for Thor SM110.
+    """Choose an FFN row tile from total work, not a batch-size lookup.
 
-    The auto policy is opt-in. It only covers the two sequence shapes
-    measured on Thor1; unknown shapes keep the full-M path.
+    For Se=672, keep the measured 256-row alignment and 1536-row cap.
+    Divide total rows into the fewest tiles allowed by that cap, then choose
+    the smallest aligned tile that still covers that tile count.
     """
     raw = os.environ.get("FLASHRT_THOR_BATCH_ENCODER_FFN_M_TILE", "0").strip().lower()
     if raw == "auto":
-        if Se == 672:
-            return {4: 1536, 5: 1280, 6: 1536, 7: 1280, 8: 1536}.get(B, 0)
+        if Se == 672 and B >= 4:
+            total_rows = B * Se
+            max_tile_rows = 1536
+            row_alignment = 256
+            tile_count = (total_rows + max_tile_rows - 1) // max_tile_rows
+            tile_rows = (
+                (total_rows + tile_count * row_alignment - 1)
+                // (tile_count * row_alignment)
+            ) * row_alignment
+            return min(max_tile_rows, tile_rows)
         if Se == 526 and B >= 4:
             return 1280
         return 0
@@ -145,6 +154,8 @@ def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
 
     act_scales = weights['act_scales']
     alpha_host = weights['alpha_host']
+    fp4_ffn = weights.get('fp4_ffn')
+    fp4_layers = fp4_ffn['layers'] if fp4_ffn is not None else ()
 
     # Per-sample KV slab device pointers (one per b, one ptr per slab).
     Kc_b2 = weights['Kc_b2']
@@ -178,9 +189,16 @@ def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
     )
 
     ffn_m_tile = _select_encoder_ffn_m_tile(B, Se)
-    # Preserve the FFN tile tested on Thor1 and split only its Down GEMM.
+    # Split Down only when the row volume amortizes the extra GEMM launches.
+    # With 4+ outer tiles, require the full 1536-row tile; otherwise the
+    # additional small Down calls erase the gain on this Thor1 shape.
+    ffn_tile_count = (
+        (B * Se + ffn_m_tile - 1) // ffn_m_tile if ffn_m_tile > 0 else 0
+    )
     split_down = (
-        fixed_shape and Se == 672 and D == 2048 and H == 16384 and B in (6, 8)
+        fixed_shape and Se == 672 and D == 2048 and H == 16384
+        and ffn_m_tile > 0 and B * Se >= 2 * ffn_m_tile
+        and (ffn_tile_count <= 3 or ffn_m_tile >= 1536)
         and os.environ.get("FLASHRT_THOR_BATCH_ENCODER_FFN_M_TILE", "0").strip().lower() == "auto"
         and os.environ.get("FLASHRT_THOR_BATCH_ENCODER_DOWN_TACTIC", "auto").strip().lower()
         in ("", "auto")
@@ -192,6 +210,7 @@ def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
 
     for l in range(L):
         last = (l == L - 1)
+        fp4_layer = fp4_ffn is not None and l in fp4_layers
 
         as_o   = act_scales + (l * 4 + 1) * 4
         as_gu  = act_scales + (l * 4 + 2) * 4
@@ -299,8 +318,48 @@ def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
             # ── 6. Quantize attn → FP8 + O proj GEMM with residual fusion ──
             # Writes directly to x: x = alpha * (o_fp8 @ o_w) + x.
             fvk.quantize_fp8_static_fp16(attn_out, o_fp8, as_o, BSe * D, stream)
-            fvk.cutlass_fp8_sq(o_fp8, weights['o_w'][l], x,
-                               BSe, D, D, alpha_host[l * 4 + 1], 1.0, stream)
+            if fp4_layer:
+                # Keep O projection separate; the FP4 pre-FFN kernel fuses
+                # this delta with the residual RMSNorm and activation quantize.
+                fvk.cutlass_fp8_sq(o_fp8, weights['o_w'][l], fg,
+                                   BSe, D, D, alpha_host[l * 4 + 1], 0.0, stream)
+            else:
+                fvk.cutlass_fp8_sq(o_fp8, weights['o_w'][l], x,
+                                   BSe, D, D, alpha_host[l * 4 + 1], 1.0, stream)
+
+            if fp4_layer:
+                kernels = fp4_ffn['kernels']
+                gu_act = fp4_ffn['gu_act']
+                down_act = fp4_ffn['down_act']
+                layer_weights = fp4_ffn['weights'][l]
+                kernels.residual_add_rms_norm_fp4_sfa_fp16(
+                    x, fg, gu_act.packed.data_ptr(), gu_act.sfa.data_ptr(),
+                    BSe, D, stream)
+                rc = kernels.cutlass_fp4_gemm_geglu_il_hw(
+                    gu_act.packed.data_ptr(), gu_act.sfa.data_ptr(),
+                    layer_weights['gu_il']['packed'].data_ptr(),
+                    layer_weights['gu_il']['sfb'].data_ptr(),
+                    fp4_ffn['p1_dummy'],
+                    down_act.packed.data_ptr(), down_act.sfa.data_ptr(),
+                    BSe, 2 * H, D, stream)
+                if rc != 0:
+                    raise RuntimeError(
+                        f"batched FP4 fused GateUp/GeGLU failed at layer {l} "
+                        f"(M={BSe}, N={2 * H}, K={D}) rc={rc}")
+                rc = kernels.cutlass_fp4_gemm_variant(
+                    fp4_ffn['down_variant'],
+                    down_act.packed.data_ptr(), down_act.sfa.data_ptr(),
+                    layer_weights['down']['packed'].data_ptr(),
+                    layer_weights['down']['sfb'].data_ptr(),
+                    fg, BSe, D, H, 1.0, 0.0, stream)
+                if rc != 0:
+                    raise RuntimeError(
+                        f"batched FP4 Down GEMM failed at layer {l} "
+                        f"(M={BSe}, N={D}, K={H}) rc={rc}")
+                as_next = act_scales + ((l + 1) * 4 + 0) * 4
+                fvk.residual_add_rms_norm_fp8_noweight_fp16(
+                    x, fg, x_fp8, BSe, D, as_next, stream)
+                continue
 
             # ── 7. RMSNorm → FP8 (residual already fused into O GEMM) ──
             fvk.rms_norm_fp8_noweight_fp16(x, x_fp8, BSe, D, as_gu, stream)
