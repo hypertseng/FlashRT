@@ -64,7 +64,7 @@ def _select_encoder_ffn_m_tile(B: int, Se: int) -> int:
     raw = os.environ.get("FLASHRT_THOR_BATCH_ENCODER_FFN_M_TILE", "0").strip().lower()
     if raw == "auto":
         if Se == 672:
-            return {4: 1344, 5: 1280, 6: 1344, 7: 1280, 8: 1344}.get(B, 0)
+            return {4: 1536, 5: 1280, 6: 1536, 7: 1280, 8: 1536}.get(B, 0)
         if Se == 526 and B >= 4:
             return 1280
         return 0
