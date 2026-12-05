@@ -11,4 +11,6 @@ int qkv_split_rope_kvcache_fp16_vec(
     __half* Q, __half* Kc, __half* Vc,
     int S, int Q_dim, int K_dim, int HD, int qkv_stride,
     long kc_offset, int kc_stride,
-    cudaStream_t stream);
+    cudaStream_t stream, int batch = 1,
+    long key_batch_stride = 0, long value_batch_stride = 0,
+    long rope_batch_stride = 0, const int* devpos = nullptr);

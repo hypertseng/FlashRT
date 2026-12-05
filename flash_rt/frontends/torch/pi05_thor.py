@@ -2745,6 +2745,7 @@ class Pi05TorchFrontendThor:
             'Vc_b2':     vc_b2,
             'act_scales':  self._enc_calib_scales.data_ptr(),
             'alpha_host':  self._enc_alpha_host,
+            'w_scales':    self._enc_w_dev.data_ptr(),
         }
         enc_dims_b2 = {
             'Se': Se, 'D': De, 'H': He, 'NH': NHe, 'HD': HDe,
@@ -2816,7 +2817,9 @@ class Pi05TorchFrontendThor:
             enc_weights_b2['enc_seqused_b2'] = [controls[0, b].data_ptr() for b in range(B)]
             enc_weights_b2['enc_seqused_tensor_b2'] = controls[0]
             ae_weights_b2['dec_seqused_b2'] = [controls[1, b].data_ptr() for b in range(B)]
+            ae_weights_b2['dec_seqused_ptr_b2'] = controls[1].data_ptr()
             ae_weights_b2['dec_devpos_b2'] = [controls[2, b].data_ptr() for b in range(B)]
+            ae_weights_b2['dec_devpos_ptr_b2'] = controls[2].data_ptr()
             ae_weights_b2['rope_b2'] = [self._fixed_dec_rope_b2[b].data_ptr() for b in range(B)]
 
         # When the CFG-batched pipeline is active, bake the per-step
@@ -2832,7 +2835,7 @@ class Pi05TorchFrontendThor:
                                 enc_dims_b2, stream=stream, B=B, attn=self._attn)
             decoder_forward_b2(self._ctx, fvk, ae_bufs_b2, ae_weights_b2,
                                 ae_dims_b2, stream=stream, B=B,
-                                cfg_beta=cfg_beta)
+                                attn=self._attn, cfg_beta=cfg_beta)
 
         # Graph warmup/capture runs the encoder and decoder in place.
         # infer_multi_prompt_batch stages fresh encoder inputs and noise
@@ -2933,6 +2936,7 @@ class Pi05TorchFrontendThor:
             'Vc_b2':     vc_b2,
             'act_scales':  self._enc_calib_scales.data_ptr(),
             'alpha_host':  self._enc_alpha_host,
+            'w_scales':    self._enc_w_dev.data_ptr(),
         }
         enc_dims_b2 = {
             'Se': Se, 'D': De, 'H': He, 'NH': NHe, 'HD': HDe,

@@ -2917,7 +2917,9 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
     m.def("qkv_split_rope_kvcache_fp16_vec", [](uintptr_t qkv, uintptr_t rope,
                                               uintptr_t Q, uintptr_t Kc, uintptr_t Vc,
                                               int S, int Q_dim, int K_dim, int HD, int qkv_stride,
-                                              long kc_offset, int kc_stride, uintptr_t stream) {
+                                              long kc_offset, int kc_stride, uintptr_t stream,
+                                              int batch, long key_batch_stride, long value_batch_stride,
+                                              long rope_batch_stride, uintptr_t devpos) {
         return qkv_split_rope_kvcache_fp16_vec(
                                      reinterpret_cast<const __half*>(qkv),
                                      reinterpret_cast<const __half*>(rope),
@@ -2925,10 +2927,15 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
                                      reinterpret_cast<__half*>(Kc),
                                      reinterpret_cast<__half*>(Vc),
                                      S, Q_dim, K_dim, HD, qkv_stride,
-                                     kc_offset, kc_stride, to_stream(stream));
+                                     kc_offset, kc_stride, to_stream(stream), batch,
+                                     key_batch_stride, value_batch_stride, rope_batch_stride,
+                                     reinterpret_cast<const int*>(devpos));
     }, py::arg("qkv"), py::arg("rope"), py::arg("Q"), py::arg("Kc"), py::arg("Vc"),
        py::arg("S"), py::arg("Q_dim"), py::arg("K_dim"), py::arg("HD"), py::arg("qkv_stride"),
-       py::arg("kc_offset"), py::arg("kc_stride"), py::arg("stream") = 0);
+       py::arg("kc_offset"), py::arg("kc_stride"), py::arg("stream") = 0,
+       py::arg("batch") = 1, py::arg("key_batch_stride") = 0,
+       py::arg("value_batch_stride") = 0, py::arg("rope_batch_stride") = 0,
+       py::arg("devpos") = 0);
 #endif  // FLASHRT_HAVE_THOR_VLA_KERNELS
 
     // QKV Split + RoPE + KV Cache (FP16) with runtime device K/V row offset.
@@ -3291,13 +3298,15 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
 
     // FP8 GEMM with device descale → FP16 output (pi05 gmm_fp8_kn_descale)
     m.def("fp8_gemm_descale_fp16", [](uintptr_t A, uintptr_t B, uintptr_t C,
-            int M, int N, int K, uintptr_t act_descale, uintptr_t w_descale, uintptr_t stream) {
+            int M, int N, int K, uintptr_t act_descale, uintptr_t w_descale,
+            uintptr_t stream, float beta, bool weight_nk) {
         fp8_gemm_descale_fp16(to_ptr(A), to_ptr(B), to_ptr(C), M, N, K,
             reinterpret_cast<const float*>(act_descale), reinterpret_cast<const float*>(w_descale),
-            to_stream(stream));
+            to_stream(stream), beta, weight_nk);
     }, py::arg("A"), py::arg("B"), py::arg("C"),
        py::arg("M"), py::arg("N"), py::arg("K"),
-       py::arg("act_descale"), py::arg("w_descale"), py::arg("stream") = 0);
+       py::arg("act_descale"), py::arg("w_descale"), py::arg("stream") = 0,
+       py::arg("beta") = 0.0f, py::arg("weight_nk") = false);
 
     // FP8 GEMM with device descale → FP32 output (for models with activations > FP16 range)
     m.def("fp8_gemm_descale_f32out", [](uintptr_t A, uintptr_t B, uintptr_t C,
@@ -3443,6 +3452,15 @@ PYBIND11_MODULE(flash_rt_kernels, m) {
        py::arg("seqused_k"), py::arg("attn_scale") = 1.0f, py::arg("stream") = 0,
        "seqused attention with the -inf mask folded into softmax "
        "(one fewer kernel than the mask + softmax chain)");
+
+    m.def("softmax_fp16_seqused_batched",
+          [](uintptr_t data, int batch, int rows_per_batch, int cols,
+             uintptr_t seqused_k, uintptr_t stream) {
+        return softmax_fp16_seqused_batched(
+            reinterpret_cast<__half*>(data), batch, rows_per_batch, cols,
+            reinterpret_cast<const int*>(seqused_k), to_stream(stream));
+    }, py::arg("data"), py::arg("batch"), py::arg("rows_per_batch"),
+       py::arg("cols"), py::arg("seqused_k"), py::arg("stream") = 0);
 #endif  // FLASHRT_HAVE_THOR_VLA_KERNELS
 
     // Padded attention: supports odd S_kv (pads logits lda to even).

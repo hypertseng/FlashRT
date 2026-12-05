@@ -39,7 +39,19 @@ __global__ void qkv_split_rope_kvcache_fp16_vec_kernel(
     const int4* __restrict__ qkv, const int4* __restrict__ rope,
     int4* __restrict__ Q, int4* __restrict__ Kc, int4* __restrict__ Vc,
     int S, int Q_dim8, int K_dim8, int HD8, int qkv_stride8,
-    long kc_offset8, int kc_stride8) {
+    long kc_offset8, int kc_stride8, long key_batch_stride8,
+    long value_batch_stride8, long rope_batch_stride8,
+    const int* __restrict__ devpos) {
+    const int batch_idx = static_cast<int>(blockIdx.y);
+    qkv += static_cast<long>(batch_idx) * S * qkv_stride8;
+    Q += static_cast<long>(batch_idx) * S * Q_dim8;
+    Kc += static_cast<long>(batch_idx) * key_batch_stride8;
+    Vc += static_cast<long>(batch_idx) * value_batch_stride8;
+    if (rope_batch_stride8 > 0)
+        rope += static_cast<long>(batch_idx) * rope_batch_stride8;
+    long sample_kv_offset8 = kc_offset8;
+    if (devpos != nullptr)
+        sample_kv_offset8 += static_cast<long>(devpos[batch_idx]) * kc_stride8;
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int total = S * qkv_stride8;
     if (idx >= total) return;
@@ -55,10 +67,10 @@ __global__ void qkv_split_rope_kvcache_fp16_vec_kernel(
         const int k8 = c8 - Q_dim8;
         const int4 x = qkv[s * qkv_stride8 + c8];
         const int4 cs = rope[s * HD8 + k8];
-        Kc[kc_offset8 + s * kc_stride8 + k8] = rope_rotate4(x, cs);
+        Kc[sample_kv_offset8 + s * kc_stride8 + k8] = rope_rotate4(x, cs);
     } else {
         const int v8 = c8 - Q_dim8 - K_dim8;
-        Vc[kc_offset8 + s * kc_stride8 + v8] = qkv[s * qkv_stride8 + c8];
+        Vc[sample_kv_offset8 + s * kc_stride8 + v8] = qkv[s * qkv_stride8 + c8];
     }
 }
 
@@ -69,24 +81,30 @@ int qkv_split_rope_kvcache_fp16_vec(
     __half* Q, __half* Kc, __half* Vc,
     int S, int Q_dim, int K_dim, int HD, int qkv_stride,
     long kc_offset, int kc_stride,
-    cudaStream_t stream) {
+    cudaStream_t stream, int batch, long key_batch_stride, long value_batch_stride,
+    long rope_batch_stride, const int* devpos) {
     // 16-byte alignment of every region and power-of-two head dim.
     if ((Q_dim | K_dim | HD | qkv_stride | kc_stride) & 7) return -1;
-    if (kc_offset & 7) return -1;
+    if ((kc_offset | key_batch_stride | value_batch_stride) & 7) return -1;
+    if (rope_batch_stride < 0 || (rope_batch_stride & 7)) return -1;
+    if (devpos != nullptr && rope_batch_stride == 0) return -1;
+    if (batch < 1 || batch > 65535) return -1;
+    if (batch > 1 && (key_batch_stride <= 0 || value_batch_stride <= 0)) return -1;
     if (HD & (HD - 1)) return -1;
     if (qkv_stride < Q_dim + 2 * K_dim) return -1;
 
     const int total = S * (qkv_stride >> 3);
     const int threads = 256;
     const int blocks = (total + threads - 1) / threads;
-    qkv_split_rope_kvcache_fp16_vec_kernel<<<blocks, threads, 0, stream>>>(
+    qkv_split_rope_kvcache_fp16_vec_kernel<<<dim3(blocks, batch), threads, 0, stream>>>(
         reinterpret_cast<const int4*>(qkv),
         reinterpret_cast<const int4*>(rope),
         reinterpret_cast<int4*>(Q),
         reinterpret_cast<int4*>(Kc),
         reinterpret_cast<int4*>(Vc),
         S, Q_dim >> 3, K_dim >> 3, HD >> 3, qkv_stride >> 3,
-        kc_offset >> 3, kc_stride >> 3);
+        kc_offset >> 3, kc_stride >> 3, key_batch_stride >> 3,
+        value_batch_stride >> 3, rope_batch_stride >> 3, devpos);
     const cudaError_t e = cudaGetLastError();
     return (e == cudaSuccess) ? 0 : -static_cast<int>(e);
 }

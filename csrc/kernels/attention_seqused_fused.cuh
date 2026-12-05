@@ -20,3 +20,7 @@ void attention_qkv_fp16_seqused_v2(
     const int* seqused_k,
     float attn_scale,
     cudaStream_t stream);
+
+int softmax_fp16_seqused_batched(
+    __half* data, int batch, int rows_per_batch, int cols,
+    const int* seqused_k, cudaStream_t stream);

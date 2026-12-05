@@ -33,12 +33,13 @@ namespace {
 // Both exponentiate to exactly zero, so the stored probabilities are
 // bit-identical to the mask + softmax chain.
 __global__ void softmax_fp16_seqused_kernel(
-    __half* data, int rows, int cols, const int* __restrict__ seqused_k) {
+    __half* data, int rows, int cols, const int* __restrict__ seqused_k,
+    int rows_per_batch) {
     int lane = threadIdx.x % SMV2_WARP_SIZE;
     int row = blockIdx.x;
     if (row >= rows) return;
 
-    int valid = seqused_k[0];
+    int valid = seqused_k[row / rows_per_batch];
     if (valid < 0) valid = 0;
     if (valid > cols) valid = cols;
 
@@ -102,12 +103,13 @@ __global__ void softmax_fp16_seqused_kernel(
 // per-column registers and is therefore correct at any width: without it,
 // columns past the tile were left unnormalized and still fed the PV GEMM.
 __global__ void softmax_fp16_seqused_wide_kernel(
-    __half* data, int rows, int cols, const int* __restrict__ seqused_k) {
+    __half* data, int rows, int cols, const int* __restrict__ seqused_k,
+    int rows_per_batch) {
     const int lane = threadIdx.x % SMV2_WARP_SIZE;
     const int row = blockIdx.x;
     if (row >= rows) return;
 
-    int valid = seqused_k[0];
+    int valid = seqused_k[row / rows_per_batch];
     if (valid < 0) valid = 0;
     if (valid > cols) valid = cols;
 
@@ -167,10 +169,10 @@ void attention_qkv_fp16_seqused_v2(
 
     if (S_kv_max <= SMV2_MAX_COLS) {
         softmax_fp16_seqused_kernel<<<S * NH, SMV2_WARP_SIZE, 0, stream>>>(
-            logits, S * NH, S_kv_max, seqused_k);
+            logits, S * NH, S_kv_max, seqused_k, S * NH);
     } else {
         softmax_fp16_seqused_wide_kernel<<<S * NH, SMV2_WARP_SIZE, 0, stream>>>(
-            logits, S * NH, S_kv_max, seqused_k);
+            logits, S * NH, S_kv_max, seqused_k, S * NH);
     }
 
     float one = 1.0f;
@@ -183,4 +185,21 @@ void attention_qkv_fp16_seqused_v2(
         &zero,
         out, CUDA_R_16F, HD,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+}
+
+int softmax_fp16_seqused_batched(
+    __half* data, int batch, int rows_per_batch, int cols,
+    const int* seqused_k, cudaStream_t stream) {
+    if (batch <= 0 || rows_per_batch <= 0 || cols <= 0 || seqused_k == nullptr)
+        return -1;
+    const int rows = batch * rows_per_batch;
+    if (cols <= SMV2_MAX_COLS) {
+        softmax_fp16_seqused_kernel<<<rows, SMV2_WARP_SIZE, 0, stream>>>(
+            data, rows, cols, seqused_k, rows_per_batch);
+    } else {
+        softmax_fp16_seqused_wide_kernel<<<rows, SMV2_WARP_SIZE, 0, stream>>>(
+            data, rows, cols, seqused_k, rows_per_batch);
+    }
+    const cudaError_t e = cudaGetLastError();
+    return (e == cudaSuccess) ? 0 : -static_cast<int>(e);
 }

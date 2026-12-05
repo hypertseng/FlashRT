@@ -31,7 +31,12 @@ def _select_encoder_down_gemm(fvk, B: int):
     tactic = os.environ.get(
         "FLASHRT_THOR_BATCH_ENCODER_DOWN_TACTIC", "auto").strip().lower()
     if tactic in ("", "auto"):
-        tactic = "t2" if B >= 4 and hasattr(fvk, "cutlass_fp8_t2") else "wide"
+        if B >= 4 and hasattr(fvk, "cutlass_fp8_plain"):
+            tactic = "plain"
+        elif B >= 4 and hasattr(fvk, "cutlass_fp8_t2"):
+            tactic = "t2"
+        else:
+            tactic = "wide"
 
     table = {
         "wide": fvk.cutlass_fp8_wide,
@@ -48,6 +53,22 @@ def _select_encoder_down_gemm(fvk, B: int):
             return fn
         tactic = "wide"
     return table.get(tactic, fvk.cutlass_fp8_wide)
+
+
+def _select_encoder_ffn_m_tile(B: int, Se: int) -> int:
+    """Select an empirically screened FFN row tile for Thor SM110.
+
+    The auto policy is opt-in. It only covers the two sequence shapes
+    measured on Thor1; unknown shapes keep the full-M path.
+    """
+    raw = os.environ.get("FLASHRT_THOR_BATCH_ENCODER_FFN_M_TILE", "0").strip().lower()
+    if raw == "auto":
+        if Se == 672:
+            return {4: 1344, 5: 1280, 6: 1344, 7: 1280, 8: 1344}.get(B, 0)
+        if Se == 526 and B >= 4:
+            return 1280
+        return 0
+    return int(raw or "0")
 
 
 def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
@@ -150,6 +171,11 @@ def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
         fvk, 'attention_pv_gemm_fp16_strided_batched', None)
     gateup_gemm = fvk.cutlass_fp8_sq if B >= 2 else fvk.cutlass_fp8_t1
     down_gemm = _select_encoder_down_gemm(fvk, B)
+    use_lt_down = (
+        B >= 3 and 'w_scales' in weights
+        and os.environ.get("FLASHRT_THOR_BATCH_ENCODER_DOWN_TACTIC", "").strip().lower()
+        == "cublaslt"
+    )
 
     # ── Layer 0, step 1: RMSNorm → FP8 (first layer, no preceding residual add) ──
     as_qkv_0 = act_scales + (0 * 4 + 0) * 4
@@ -271,22 +297,52 @@ def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
             fvk.rms_norm_fp8_noweight_fp16(x, x_fp8, BSe, D, as_gu, stream)
 
             # ── 8. Gate+Up merged GEMM (M=B*Se) ──
-            gateup_gemm(x_fp8, weights['gate_w'][l], gate,
-                        BSe, H * 2, D, alpha_host[l * 4 + 2], 0.0, stream)
+            ffn_m_tile = _select_encoder_ffn_m_tile(B, Se)
+            if B >= 4 and 0 < ffn_m_tile < BSe:
+                for row_start in range(0, BSe, ffn_m_tile):
+                    tile_M = min(ffn_m_tile, BSe - row_start)
+                    x_fp8_tile = x_fp8 + row_start * D
+                    gate_tile = gate + row_start * H * 4
+                    hid_fp8_tile = hid_fp8 + row_start * H
+                    x_tile = x + row_start * D * 2
 
-            # ── 9. GELU(gate) × up → FP8 (flat, M=B*Se*H) ──
-            fvk.gate_geglu_merged_fp8_fp16(gate, hid_fp8, BSe, H,
-                                               as_d, stream)
+                    gateup_gemm(
+                        x_fp8_tile, weights['gate_w'][l], gate_tile,
+                        tile_M, H * 2, D,
+                        alpha_host[l * 4 + 2], 0.0, stream)
+                    fvk.gate_geglu_merged_fp8_fp16(
+                        gate_tile, hid_fp8_tile, tile_M, H, as_d, stream)
+                    if use_lt_down:
+                        fvk.fp8_gemm_descale_fp16(
+                            hid_fp8_tile, weights['down_w'][l], x_tile,
+                            tile_M, D, H, as_d,
+                            weights['w_scales'] + (l * 4 + 3) * 4,
+                            stream, beta=1.0, weight_nk=True)
+                    else:
+                        down_gemm(
+                            hid_fp8_tile, weights['down_w'][l], x_tile,
+                            tile_M, D, H,
+                            alpha_host[l * 4 + 3], 1.0, stream)
+            else:
+                gateup_gemm(
+                    x_fp8, weights['gate_w'][l], gate,
+                    BSe, H * 2, D,
+                    alpha_host[l * 4 + 2], 0.0, stream)
+                fvk.gate_geglu_merged_fp8_fp16(
+                    gate, hid_fp8, BSe, H, as_d, stream)
+                if use_lt_down:
+                    fvk.fp8_gemm_descale_fp16(
+                        hid_fp8, weights['down_w'][l], x, BSe, D, H,
+                        as_d, weights['w_scales'] + (l * 4 + 3) * 4,
+                        stream, beta=1.0, weight_nk=True)
+                else:
+                    down_gemm(
+                        hid_fp8, weights['down_w'][l], x,
+                        BSe, D, H,
+                        alpha_host[l * 4 + 3], 1.0, stream)
 
-            # ── 10. Down GEMM with residual fusion (beta=1.0, M=B*Se) ──
-            # Writes directly to x: x = alpha * (hid_fp8 @ down_w) + x.
-            # CUTLASS epilogue aliases C=D, so beta=1.0 folds the FFN
-            # residual add into the GEMM, eliminating a separate
-            # residual_add_fp16 kernel + one B*Se*D fp16 memory pass.
-            down_gemm(hid_fp8, weights['down_w'][l], x,
-                      BSe, D, H, alpha_host[l * 4 + 3], 1.0, stream)
+            # Residual is already fused into the Down GEMM output.
 
-            # ── 11. RMSNorm → FP8 (residual already fused into Down GEMM) ──
             as_next = act_scales + ((l + 1) * 4 + 0) * 4
             fvk.rms_norm_fp8_noweight_fp16(x, x_fp8, BSe, D, as_next, stream)
 

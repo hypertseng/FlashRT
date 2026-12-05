@@ -247,14 +247,17 @@ static size_t g_fp8_ws_sz = 32 * 1024 * 1024;  // Match production (32MB)
 
 struct LtGemmKey {
     int M, N, K;
-    bool operator==(const LtGemmKey& o) const { return M==o.M && N==o.N && K==o.K; }
+    bool weight_nk = false;
+    bool operator==(const LtGemmKey& o) const {
+        return M == o.M && N == o.N && K == o.K && weight_nk == o.weight_nk;
+    }
 };
 struct LtGemmKeyHash {
     size_t operator()(const LtGemmKey& k) const {
         size_t h = std::hash<int>()(k.M);
         h ^= std::hash<int>()(k.N) + 0x9e3779b9 + (h<<6) + (h>>2);
         h ^= std::hash<int>()(k.K) + 0x9e3779b9 + (h<<6) + (h>>2);
-        return h;
+        return (h << 1) ^ static_cast<size_t>(k.weight_nk);
     }
 };
 struct CachedLtGemm {
@@ -310,22 +313,24 @@ static void check_heuristic(cublasStatus_t status, int returned_results,
 void fp8_gemm_descale_fp16(const void* A_fp8, const void* B_fp8, void* C_fp16,
                              int M, int N, int K,
                              const float* act_descale, const float* w_descale,
-                             cudaStream_t stream) {
+                             cudaStream_t stream, float beta, bool weight_nk) {
     const char* name = "fp8_gemm_descale_fp16";
     ensure_fp8_lt(name, M, N, K);
 
-    LtGemmKey key{M, N, K};
+    LtGemmKey key{M, N, K, weight_nk};
     auto it = g_lt_cache.find(key);
     if (it == g_lt_cache.end()) {
         CachedLtGemm cg{};
         check_cublaslt(cublasLtMatmulDescCreate(&cg.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F),
                        name, M, N, K, "cublasLtMatmulDescCreate");
+        cublasOperation_t opA = weight_nk ? CUBLAS_OP_T : CUBLAS_OP_N;
         cublasOperation_t opN = CUBLAS_OP_N;
-        check_cublaslt(cublasLtMatmulDescSetAttribute(cg.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opN, sizeof(opN)),
+        check_cublaslt(cublasLtMatmulDescSetAttribute(cg.desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA)),
                        name, M, N, K, "set TRANSA");
         check_cublaslt(cublasLtMatmulDescSetAttribute(cg.desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)),
                        name, M, N, K, "set TRANSB");
-        check_cublaslt(cublasLtMatrixLayoutCreate(&cg.Adesc, CUDA_R_8F_E4M3, N, K, N),
+        check_cublaslt(cublasLtMatrixLayoutCreate(&cg.Adesc, CUDA_R_8F_E4M3,
+                       weight_nk ? K : N, weight_nk ? N : K, weight_nk ? K : N),
                        name, M, N, K, "create A layout");
         check_cublaslt(cublasLtMatrixLayoutCreate(&cg.Bdesc, CUDA_R_8F_E4M3, K, M, K),
                        name, M, N, K, "create B layout");
@@ -352,7 +357,7 @@ void fp8_gemm_descale_fp16(const void* A_fp8, const void* B_fp8, void* C_fp16,
                    name, M, N, K, "set A scale pointer");
     check_cublaslt(cublasLtMatmulDescSetAttribute(cg.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &act_descale, sizeof(act_descale)),
                    name, M, N, K, "set B scale pointer");
-    float alpha = 1.0f, beta = 0.0f;
+    float alpha = 1.0f;
     check_cublaslt(cublasLtMatmul(g_fp8_lt, cg.desc, &alpha, B_fp8, cg.Adesc, A_fp8, cg.Bdesc,
                     &beta, C_fp16, cg.Cdesc, C_fp16, cg.Cdesc,
                     &cg.algo, g_fp8_ws, g_fp8_ws_sz, stream),

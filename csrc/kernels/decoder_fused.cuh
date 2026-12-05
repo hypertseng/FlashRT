@@ -64,7 +64,8 @@ void action_update_from_fp32(const float* delta, const __half* bias,
 void fp8_gemm_descale_fp16(const void* A_fp8, const void* B_fp8, void* C_fp16,
                              int M, int N, int K,
                              const float* act_descale, const float* w_descale,
-                             cudaStream_t stream = 0);
+                             cudaStream_t stream = 0, float beta = 0.0f,
+                             bool weight_nk = false);
 
 // FP32 output variant — for models with activations exceeding FP16 range
 void fp8_gemm_descale_f32out(const void* A_fp8, const void* B_fp8, void* C_fp32,

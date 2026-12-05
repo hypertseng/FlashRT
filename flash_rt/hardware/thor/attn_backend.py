@@ -303,18 +303,19 @@ class ThorFlashAttnBackend(AttentionBackendBase):
                             scratch: int, *, batch: int, seq: int,
                             heads: int, head_dim: int,
                             key_batch_stride: int, value_batch_stride: int,
-                            valid_lengths=None, stream: int = 0) -> None:
+                            valid_lengths=None, stream: int = 0, query_seq: int | None = None) -> None:
         if not self._use_fa4:
             raise RuntimeError("FA4 batch entry called on a non-FA4 backend")
-        # Existing logits scratch is B*heads*seq*seq fp16 elements.
+        query_seq = seq if query_seq is None else query_seq
+        # Logits scratch has B*heads*query_seq*seq fp16 elements.
         if seq < head_dim:
-            raise ValueError("FA4 output requires larger encoder scratch")
-        q = _fp16_tensor_from_ptr(q_output, (batch, seq, heads, head_dim))
+            raise ValueError("FA4 output requires larger attention scratch")
+        q = _fp16_tensor_from_ptr(q_output, (batch, query_seq, heads, head_dim))
         k = _fp16_tensor_from_ptr(keys, (batch, seq, 1, head_dim),
                                   (key_batch_stride, head_dim, head_dim, 1))
         v = _fp16_tensor_from_ptr(values, (batch, seq, 1, head_dim),
                                   (value_batch_stride, head_dim, head_dim, 1))
-        out = _fp16_tensor_from_ptr(scratch, (batch, seq, heads, head_dim))
+        out = _fp16_tensor_from_ptr(scratch, (batch, query_seq, heads, head_dim))
         with self._fa4_stream_context(stream):
             self._fa4_fwd(q, k, v, seqused_k=valid_lengths,
                           causal=False, num_splits=1, pack_gqa=True, out=out)

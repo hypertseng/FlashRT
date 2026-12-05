@@ -35,6 +35,7 @@ Functions:
 """
 
 import math
+import os
 
 from .rtc_batch_mask import copy_prefix_masked_
 
@@ -189,6 +190,27 @@ def decoder_forward_b2(ctx, fvk, bufs, weights, dims, stream=0, *,
     qkv_stride_bytes = S * 2560 * 2
     attn_q_stride_bytes = S * Q_dim * 2
 
+    batch_fa4 = (
+        B > 1 and not fixed_shape and attn is not None
+        and getattr(attn, 'uses_fa4', False)
+        and os.environ.get("FLASHRT_THOR_BATCH_DECODER_FA4") == "1"
+    )
+    batch_strided = (
+        B > 1 and not batch_fa4
+        and os.environ.get("FLASHRT_THOR_BATCH_DECODER_STRIDED") == "1"
+    )
+    batch_rope = batch_fa4 or batch_strided or (
+        B > 1
+        and os.environ.get("FLASHRT_THOR_BATCH_DECODER_ROPE") == "1"
+    )
+    if batch_rope:
+        split_rope_batched = fvk.qkv_split_rope_kvcache_fp16_vec
+        key_stride = (Kc_b2[1] - Kc_b2[0]) // 2
+        value_stride = (Vc_b2[1] - Vc_b2[0]) // 2
+    if batch_strided:
+        logits_stride = S * NH * total_keys
+        query_stride = attn_q_stride_bytes // 2
+
     for s in range(steps):
         if rtc_prefix_len > 0:
             lock_prefix()
@@ -217,43 +239,96 @@ def decoder_forward_b2(ctx, fvk, bufs, weights, dims, stream=0, *,
                 xn_fp8, qw_ptr, qkv, BS, 2560, D,
                 act_scale_qkv, w_scale_qkv, stream)
 
-            # ── C2b: Per-sample RoPE + QKV split + KV cache ──
-            kv_offset = l * total_keys * HD + enc_seq * HD
-            for b in range(B):
+            # ── C2b/C3: RoPE + KV write, then cross-attention ──
+            kv_layer_offset = l * total_keys * HD
+            kv_offset = kv_layer_offset + enc_seq * HD
+            if batch_rope:
                 if fixed_shape:
-                    fvk.qkv_split_rope_kvcache_fp16_devpos(
-                        qkv + b * qkv_stride_bytes, ropes[b],
-                        attn_out + b * attn_q_stride_bytes,
-                        Kc_b2[b], Vc_b2[b], dec_positions[b],
-                        S, Q_dim, K_dim, HD, 2560,
-                        l * total_keys * HD, HD, stream)
+                    batched_rope = ropes[0]
+                    rope_batch_stride = S * HD
+                    rope_devpos = weights.get('dec_devpos_ptr_b2', 0)
+                    if not rope_devpos:
+                        raise ValueError("fixed batched RoPE requires dec_devpos_ptr_b2")
+                    batched_kv_offset = kv_layer_offset
                 else:
-                    fvk.qkv_split_rope_kvcache_fp16(
-                        qkv + b * qkv_stride_bytes,
-                        rope,
-                        attn_out + b * attn_q_stride_bytes,
-                        Kc_b2[b], Vc_b2[b],
-                        S, Q_dim, K_dim, HD, 2560,
-                        kv_offset, HD, stream)
+                    batched_rope = rope
+                    rope_batch_stride = 0
+                    rope_devpos = 0
+                    batched_kv_offset = kv_offset
+                rc = split_rope_batched(
+                    qkv, batched_rope, attn_out, Kc_b2[0], Vc_b2[0],
+                    S, Q_dim, K_dim, HD, 2560, batched_kv_offset, HD, stream,
+                    batch=B, key_batch_stride=key_stride,
+                    value_batch_stride=value_stride,
+                    rope_batch_stride=rope_batch_stride, devpos=rope_devpos)
+                if rc != 0:
+                    raise RuntimeError(f"Thor batched RoPE failed ({rc})")
+            else:
+                # ── C2b: Per-sample RoPE + QKV split + KV cache ──
+                for b in range(B):
+                    if fixed_shape:
+                        fvk.qkv_split_rope_kvcache_fp16_devpos(
+                            qkv + b * qkv_stride_bytes, ropes[b],
+                            attn_out + b * attn_q_stride_bytes,
+                            Kc_b2[b], Vc_b2[b], dec_positions[b],
+                            S, Q_dim, K_dim, HD, 2560,
+                            l * total_keys * HD, HD, stream)
+                    else:
+                        fvk.qkv_split_rope_kvcache_fp16(
+                            qkv + b * qkv_stride_bytes,
+                            rope,
+                            attn_out + b * attn_q_stride_bytes,
+                            Kc_b2[b], Vc_b2[b],
+                            S, Q_dim, K_dim, HD, 2560,
+                            kv_offset, HD, stream)
 
-            # ── C3: Per-sample cross-attention ──
-            for b in range(B):
-                K_ptr = Kc_b2[b] + l * total_keys * HD * 2
-                V_ptr = Vc_b2[b] + l * total_keys * HD * 2
+            if batch_fa4:
+                attn.run_batched_encoder(
+                    attn_out, Kc_b2[0] + kv_layer_offset * 2,
+                    Vc_b2[0] + kv_layer_offset * 2, logits,
+                    batch=B, seq=total_keys, query_seq=S, heads=NH, head_dim=HD,
+                    key_batch_stride=key_stride, value_batch_stride=value_stride,
+                    stream=stream)
+            elif batch_strided:
+                K_base = Kc_b2[0] + kv_layer_offset * 2
+                V_base = Vc_b2[0] + kv_layer_offset * 2
+                fvk.attention_qk_gemm_fp16_strided_batched(
+                    ctx, attn_out, K_base, logits, S, total_keys, NH, HD,
+                    total_keys, query_stride, key_stride, logits_stride,
+                    B, attn_scale, stream)
                 if fixed_shape:
-                    fvk.attention_qkv_fp16_seqused(
-                        ctx, attn_out + b * attn_q_stride_bytes,
-                        K_ptr, V_ptr, logits,
-                        attn_out + b * attn_q_stride_bytes,
-                        S, total_keys, NH, HD, dec_valid[b], attn_scale, stream)
+                    seqused_ptr = weights.get('dec_seqused_ptr_b2', 0)
+                    if not seqused_ptr:
+                        raise ValueError("fixed batched attention requires dec_seqused_ptr_b2")
+                    rc = fvk.softmax_fp16_seqused_batched(
+                        logits, B, S * NH, total_keys, seqused_ptr, stream)
+                    if rc != 0:
+                        raise RuntimeError(f"Thor batched seqused softmax failed ({rc})")
                 else:
-                    fvk.attention_qkv_fp16(
-                        ctx,
-                        attn_out + b * attn_q_stride_bytes,
-                        K_ptr, V_ptr,
-                        logits,  # scratch reused
-                        attn_out + b * attn_q_stride_bytes,
-                        S, total_keys, NH, HD, attn_scale, stream)
+                    fvk.softmax_fp16(logits, BS * NH, total_keys, stream)
+                fvk.attention_pv_gemm_fp16_strided_batched(
+                    ctx, V_base, logits, attn_out, S, total_keys, NH, HD,
+                    total_keys, value_stride, logits_stride, query_stride,
+                    B, stream)
+            else:
+                # ── C3: Per-sample cross-attention ──
+                for b in range(B):
+                    K_ptr = Kc_b2[b] + l * total_keys * HD * 2
+                    V_ptr = Vc_b2[b] + l * total_keys * HD * 2
+                    if fixed_shape:
+                        fvk.attention_qkv_fp16_seqused(
+                            ctx, attn_out + b * attn_q_stride_bytes,
+                            K_ptr, V_ptr, logits,
+                            attn_out + b * attn_q_stride_bytes,
+                            S, total_keys, NH, HD, dec_valid[b], attn_scale, stream)
+                    else:
+                        fvk.attention_qkv_fp16(
+                            ctx,
+                            attn_out + b * attn_q_stride_bytes,
+                            K_ptr, V_ptr,
+                            logits,  # scratch reused
+                            attn_out + b * attn_q_stride_bytes,
+                            S, total_keys, NH, HD, attn_scale, stream)
 
             # ── C4: Quantize attn → FP8 + O proj GEMM (flat, M = B*S) ──
             act_scale_o = act_scales + (step_scale_base + l * 4 + 1) * 4
