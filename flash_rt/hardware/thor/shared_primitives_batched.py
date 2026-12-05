@@ -177,6 +177,15 @@ def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
         == "cublaslt"
     )
 
+    ffn_m_tile = _select_encoder_ffn_m_tile(B, Se)
+    # Preserve the FFN tile tested on Thor1 and split only its Down GEMM.
+    split_down = (
+        fixed_shape and Se == 672 and D == 2048 and H == 16384 and B in (6, 8)
+        and os.environ.get("FLASHRT_THOR_BATCH_ENCODER_FFN_M_TILE", "0").strip().lower() == "auto"
+        and os.environ.get("FLASHRT_THOR_BATCH_ENCODER_DOWN_TACTIC", "auto").strip().lower()
+        in ("", "auto")
+    )
+
     # ── Layer 0, step 1: RMSNorm → FP8 (first layer, no preceding residual add) ──
     as_qkv_0 = act_scales + (0 * 4 + 0) * 4
     fvk.rms_norm_fp8_noweight_fp16(x, x_fp8, BSe, D, as_qkv_0, stream)
@@ -297,7 +306,6 @@ def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
             fvk.rms_norm_fp8_noweight_fp16(x, x_fp8, BSe, D, as_gu, stream)
 
             # ── 8. Gate+Up merged GEMM (M=B*Se) ──
-            ffn_m_tile = _select_encoder_ffn_m_tile(B, Se)
             if B >= 4 and 0 < ffn_m_tile < BSe:
                 for row_start in range(0, BSe, ffn_m_tile):
                     tile_M = min(ffn_m_tile, BSe - row_start)
@@ -318,6 +326,13 @@ def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
                             tile_M, D, H, as_d,
                             weights['w_scales'] + (l * 4 + 3) * 4,
                             stream, beta=1.0, weight_nk=True)
+                    elif split_down:
+                        for down_start in range(0, tile_M, 1024):
+                            down_rows = min(1024, tile_M - down_start)
+                            fvk.cutlass_fp8_wide(
+                                hid_fp8_tile + down_start * H, weights['down_w'][l],
+                                x_tile + down_start * D * 2, down_rows, D, H,
+                                alpha_host[l * 4 + 3], 1.0, stream)
                     else:
                         down_gemm(
                             hid_fp8_tile, weights['down_w'][l], x_tile,
