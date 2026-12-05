@@ -306,10 +306,24 @@ def decoder_forward_b2(ctx, fvk, bufs, weights, dims, stream=0, *,
                         raise RuntimeError(f"Thor batched seqused softmax failed ({rc})")
                 else:
                     fvk.softmax_fp16(logits, BS * NH, total_keys, stream)
-                fvk.attention_pv_gemm_fp16_strided_batched(
-                    ctx, V_base, logits, attn_out, S, total_keys, NH, HD,
-                    total_keys, value_stride, logits_stride, query_stride,
-                    B, stream)
+                serial_pv = os.environ.get(
+                    "FLASHRT_THOR_BATCH_DECODER_PV_SERIAL", "1"
+                ) != "0"
+                if serial_pv:
+                    # Keep the batched QK/softmax path, but preserve the
+                    # per-sample PV accumulation order for action parity.
+                    for b in range(B):
+                        fvk.attention_pv_gemm_fp16(
+                            ctx,
+                            V_base + b * value_stride * 2,
+                            logits + b * logits_stride * 2,
+                            attn_out + b * query_stride * 2,
+                            S, total_keys, NH, HD, total_keys, stream)
+                else:
+                    fvk.attention_pv_gemm_fp16_strided_batched(
+                        ctx, V_base, logits, attn_out, S, total_keys, NH, HD,
+                        total_keys, value_stride, logits_stride, query_stride,
+                        B, stream)
             else:
                 # ── C3: Per-sample cross-attention ──
                 for b in range(B):
