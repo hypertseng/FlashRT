@@ -462,9 +462,10 @@ set(CUTLASS_INCLUDE ${CUTLASS_DIR}/include)
 if(NOT EXISTS ${CUTLASS_INCLUDE}/cutlass/cutlass.h)
   message(FATAL_ERROR
     "CUTLASS headers not found at ${CUTLASS_INCLUDE}.\n"
-    "Run the following from the repo root before cmake:\n"
+    "Run one of the following before cmake:\n"
+    "    git submodule update --init --recursive third_party/cutlass\n"
     "    git clone --depth 1 --branch v4.4.2 https://github.com/NVIDIA/cutlass.git third_party/cutlass\n"
-    "(CUTLASS is intentionally not bundled in the repo to keep clone size small.)")
+    "or pass -DCUTLASS_DIR=/path/to/cutlass.")
 endif()
 
 # ── Find Python & pybind11 ──

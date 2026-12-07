@@ -1,0 +1,5 @@
+[submodule "third_party/cutlass"]
+	path = third_party/cutlass
+	url = https://github.com/NVIDIA/cutlass.git
+	branch = v4.4.2
+	shallow = true
