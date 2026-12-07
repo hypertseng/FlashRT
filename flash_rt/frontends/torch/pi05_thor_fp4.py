@@ -100,6 +100,7 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
                  use_fp8: bool = True,
                  state_prompt_mode: str = "exact",
                  state_prompt_fixed_max_len=None,
+                 state_prompt_buckets=None,
                  use_fa4: bool = False,
                  rtc_prefix_len: int = 0,
                  use_fp4_encoder_attn: bool = False,
@@ -122,6 +123,7 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
                          use_fp8=use_fp8,
                          state_prompt_mode=state_prompt_mode,
                          state_prompt_fixed_max_len=state_prompt_fixed_max_len,
+                         state_prompt_buckets=state_prompt_buckets,
                          use_fa4=use_fa4,
                          rtc_prefix_len=rtc_prefix_len)
 
@@ -1511,7 +1513,19 @@ class Pi05TorchFrontendThorFP4(Pi05TorchFrontendThor):
             raise RuntimeError("batched fused NVFP4 FFN requires interleaved GU weights")
 
         M = int(B) * int(Se)
-        if getattr(self, '_fp4_b2_scratch_M', None) != M:
+        arena = getattr(self, '_thor_scratch_arena', None)
+        if getattr(self, '_prompt_buckets', None) is not None and arena is not None:
+            se_global = int(self.sig_S) + int(self._state_prompt_fixed_max_len)
+            if se_global % 2 != 0:
+                se_global += 1
+            m_target = int(arena.max_batch_size) * se_global
+            if getattr(self, '_fp4_b2_scratch_M', 0) < m_target:
+                self._fp4_b2_gu_scratch = FP4ActScratch(m_target, self.De, device='cuda')
+                self._fp4_b2_down_scratch = FP4ActScratch(m_target, self.He, device='cuda')
+                self._fp4_b2_p1_dummy = torch.zeros(
+                    m_target, self.He, dtype=torch.uint8, device='cuda')
+                self._fp4_b2_scratch_M = m_target
+        elif getattr(self, '_fp4_b2_scratch_M', None) != M:
             self._fp4_b2_gu_scratch = FP4ActScratch(M, self.De, device='cuda')
             self._fp4_b2_down_scratch = FP4ActScratch(M, self.He, device='cuda')
             self._fp4_b2_p1_dummy = torch.zeros(

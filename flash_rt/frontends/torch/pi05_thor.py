@@ -199,6 +199,7 @@ class Pi05TorchFrontendThor:
                  use_cuda_graph: bool = True, autotune: int = 3,
                  use_fp8: bool = True, state_prompt_mode: str = "exact",
                  state_prompt_fixed_max_len: Optional[int] = None,
+                 state_prompt_buckets=None,
                  use_fa4: bool = False, rtc_prefix_len: int = 0,
                  num_steps: int | None = None,
                  action_dim: int | None = None, action_horizon: int | None = None):
@@ -274,6 +275,24 @@ class Pi05TorchFrontendThor:
                     f"got {fixed_cap}")
         self._state_prompt_fixed_max_len = fixed_cap
         self._state_prompt_fixed_shape_active = False
+        raw_buckets = state_prompt_buckets
+        if raw_buckets is None:
+            env_buckets = os.environ.get("FLASHRT_THOR_PROMPT_BUCKETS", "").strip()
+            if env_buckets:
+                raw_buckets = [int(x.strip()) for x in env_buckets.split(",") if x.strip()]
+        if raw_buckets is not None:
+            if state_mode != "fixed":
+                raise ValueError("state_prompt_buckets requires state_prompt_mode='fixed'")
+            buckets = tuple(sorted({int(b) for b in raw_buckets}))
+            if not buckets or any(b < 2 or b > 256 or b % 2 != 0 for b in buckets):
+                raise ValueError(f"state_prompt_buckets must contain even integers in [2, 256], got {buckets}")
+            self._prompt_buckets = buckets
+            if fixed_cap is None or buckets[-1] > int(self._state_prompt_fixed_max_len):
+                self._state_prompt_fixed_max_len = buckets[-1]
+            self._b1_bucket_cache = {}
+        else:
+            self._prompt_buckets = None
+            self._b1_bucket_cache = None
         # CUDA graphs bake the prefix length into the decoder call.  Keep
         # the active value separate so the first request (which has no
         # previous chunk) can run with prefix_len=0 and the prefix graph is
@@ -843,11 +862,24 @@ class Pi05TorchFrontendThor:
 
         logger.info("Weights loaded for Pi05TorchFrontendThor")
 
-    def _thor_batch_scratch(self, name, shape, batch_size, dtype, *, device="cuda"):
+    def _select_prompt_bucket(self, seq_len: int) -> int:
+        for b in self._prompt_buckets:
+            if b >= int(seq_len):
+                return int(b)
+        raise ValueError(
+            f"prompt length {seq_len} exceeds max prompt bucket {self._prompt_buckets[-1]}"
+        )
+
+    def _thor_batch_scratch(self, name, shape, batch_size, dtype, *,
+                            device="cuda", max_per_sample=None,
+                            allow_shrink=False):
         arena = getattr(self, "_thor_scratch_arena", None)
         if arena is None:
             return torch.empty(shape, dtype=dtype, device=device)
-        return arena.acquire(name, shape, batch_size=batch_size, dtype=dtype)
+        return arena.acquire(
+            name, shape, batch_size=batch_size, dtype=dtype,
+            allow_shrink=allow_shrink, max_per_sample=max_per_sample,
+        )
 
     def _alloc_b2_buffers(self, B: int = 2, Se_dynamic: int = None) -> None:
         """Allocate all B=N inference buffers.
@@ -864,8 +896,11 @@ class Pi05TorchFrontendThor:
         """
         if B < 2:
             raise ValueError(f"_alloc_b2_buffers requires B >= 2; got {B}")
-        if os.environ.get("FLASHRT_THOR_BATCH_SCRATCH", "0") == "1":
-            max_batch = int(os.environ.get("FLASHRT_BATCH_SCRATCH_MAX", "0"))
+        buckets_active = getattr(self, "_prompt_buckets", None) is not None
+        use_arena = (os.environ.get("FLASHRT_THOR_BATCH_SCRATCH", "0") == "1") or buckets_active
+        if use_arena:
+            max_batch_env = int(os.environ.get("FLASHRT_BATCH_SCRATCH_MAX", "0"))
+            max_batch = max(max_batch_env, 8, B) if buckets_active and max_batch_env == 0 else max_batch_env
             if max_batch < B:
                 raise ValueError("Thor scratch requires FLASHRT_BATCH_SCRATCH_MAX >= batch")
             if self._state_prompt_mode != "fixed":
@@ -880,13 +915,29 @@ class Pi05TorchFrontendThor:
         NHe = self.NHe; HDe = self.HDe
         Sa = self.Sa; Da = self.Da; Ha = self.Ha; La = self.La
         Se_max = Se_dynamic if Se_dynamic is not None else self._enc_x.shape[0]
-        total_keys_max = self._Kc.shape[1]
+        total_keys_max = int(Se_max) + int(Sa) if buckets_active else self._Kc.shape[1]
+        Se_global = (self.sig_S + int(self._state_prompt_fixed_max_len)) if buckets_active else int(Se_max)
+        if Se_global % 2 != 0:
+            Se_global += 1
+        tk_global = Se_global + int(Sa) if buckets_active else int(total_keys_max)
 
         # ── KV cache (B, La, total_keys_max, HD) ──
-        self._Kc_b2 = torch.zeros(B, Le, total_keys_max, HDe,
-                                   dtype=fp16, device='cuda')
-        self._Vc_b2 = torch.zeros(B, Le, total_keys_max, HDe,
-                                   dtype=fp16, device='cuda')
+        if buckets_active:
+            self._Kc_b2 = self._thor_batch_scratch(
+                '_Kc_b2', (B, Le, total_keys_max, HDe), B, fp16,
+                max_per_sample=Le * tk_global * HDe, allow_shrink=True,
+            )
+            self._Vc_b2 = self._thor_batch_scratch(
+                '_Vc_b2', (B, Le, total_keys_max, HDe), B, fp16,
+                max_per_sample=Le * tk_global * HDe, allow_shrink=True,
+            )
+            self._Kc_b2.zero_()
+            self._Vc_b2.zero_()
+        else:
+            self._Kc_b2 = torch.zeros(B, Le, total_keys_max, HDe,
+                                      dtype=fp16, device='cuda')
+            self._Vc_b2 = torch.zeros(B, Le, total_keys_max, HDe,
+                                      dtype=fp16, device='cuda')
 
         # ── SigLIP batched buffers (for batched SigLIP CUDA Graph) ──
         # Contiguous [B*S_sig, D] layout so GEMMs see one big M dimension.
@@ -938,30 +989,72 @@ class Pi05TorchFrontendThor:
         # Per-sample lang embedding buffers for each sample's prompt.
         # Multi-prompt batches use the batch max language length, which can
         # be larger than the prompt used to initialize the serial buffers.
-        lang_slots = max(int(self._lang_emb.shape[0]),
-                         int(Se_max - self.sig_S))
+        lang_slots = max(
+            int(self._lang_emb.shape[0]),
+            int(Se_max - self.sig_S),
+            int(self._state_prompt_fixed_max_len or 0) if buckets_active else 0,
+        )
         self._lang_emb_b2 = torch.zeros(B, lang_slots, self.De,
                                         dtype=fp16, device='cuda')
         self._siglip_batched_graph = None
         self._siglip_batched_B = B
 
         # ── Encoder buffers (B*Se, ...) ──
-        self._enc_x_b2     = self._thor_batch_scratch('_enc_x_b2', (B * Se_max, De), B, fp16)
-        self._enc_x_fp8_b2 = torch.zeros(B * Se_max * De, dtype=torch.uint8, device='cuda')
-        self._enc_qkv_buf_b2 = self._thor_batch_scratch('_enc_qkv_buf_b2', (B * Se_max, 2560), B, fp16)
-        self._enc_logits_b2  = self._thor_batch_scratch('_enc_logits_b2', (B * Se_max * NHe, total_keys_max), B, fp16)  # scratch reused per sample
-        self._enc_attn_b2    = self._thor_batch_scratch('_enc_attn_b2', (B * Se_max, NHe * HDe), B, fp16)
-        self._enc_o_fp8_b2   = torch.zeros(B * Se_max * NHe * HDe, dtype=torch.uint8, device='cuda')
-        self._enc_gate_b2    = self._thor_batch_scratch('_enc_gate_b2', (B * Se_max, 2 * He), B, fp16)
-        self._enc_hid_fp8_b2 = torch.zeros(B * Se_max * He, dtype=torch.uint8, device='cuda')
-        self._enc_fg_b2      = self._thor_batch_scratch('_enc_fg_b2', (B * Se_max, De), B, fp16)
+        self._enc_x_b2 = self._thor_batch_scratch(
+            '_enc_x_b2', (B * Se_max, De), B, fp16,
+            max_per_sample=Se_global * De, allow_shrink=buckets_active,
+        )
+        self._enc_x_fp8_b2 = (
+            self._thor_batch_scratch(
+                '_enc_x_fp8_b2', (B * Se_max * De,), B, torch.uint8,
+                max_per_sample=Se_global * De, allow_shrink=True,
+            )
+            if buckets_active else torch.zeros(B * Se_max * De, dtype=torch.uint8, device='cuda')
+        )
+        self._enc_qkv_buf_b2 = self._thor_batch_scratch(
+            '_enc_qkv_buf_b2', (B * Se_max, 2560), B, fp16,
+            max_per_sample=Se_global * 2560, allow_shrink=buckets_active,
+        )
+        self._enc_logits_b2 = self._thor_batch_scratch(
+            '_enc_logits_b2', (B * Se_max * NHe, total_keys_max), B, fp16,
+            max_per_sample=Se_global * NHe * tk_global, allow_shrink=buckets_active,
+        )
+        self._enc_attn_b2 = self._thor_batch_scratch(
+            '_enc_attn_b2', (B * Se_max, NHe * HDe), B, fp16,
+            max_per_sample=Se_global * NHe * HDe, allow_shrink=buckets_active,
+        )
+        self._enc_o_fp8_b2 = (
+            self._thor_batch_scratch(
+                '_enc_o_fp8_b2', (B * Se_max * NHe * HDe,), B, torch.uint8,
+                max_per_sample=Se_global * NHe * HDe, allow_shrink=True,
+            )
+            if buckets_active else torch.zeros(B * Se_max * NHe * HDe, dtype=torch.uint8, device='cuda')
+        )
+        self._enc_gate_b2 = self._thor_batch_scratch(
+            '_enc_gate_b2', (B * Se_max, 2 * He), B, fp16,
+            max_per_sample=Se_global * 2 * He, allow_shrink=buckets_active,
+        )
+        self._enc_hid_fp8_b2 = (
+            self._thor_batch_scratch(
+                '_enc_hid_fp8_b2', (B * Se_max * He,), B, torch.uint8,
+                max_per_sample=Se_global * He, allow_shrink=True,
+            )
+            if buckets_active else torch.zeros(B * Se_max * He, dtype=torch.uint8, device='cuda')
+        )
+        self._enc_fg_b2 = self._thor_batch_scratch(
+            '_enc_fg_b2', (B * Se_max, De), B, fp16,
+            max_per_sample=Se_global * De, allow_shrink=buckets_active,
+        )
 
         # ── Decoder buffers (B*Sa, ...) ──
         self._ae_x_b2   = self._thor_batch_scratch('_ae_x_b2', (B * Sa, Da), B, fp16)
         self._ae_xn_b2  = self._thor_batch_scratch('_ae_xn_b2', (B * Sa, Da), B, fp16)
         self._ae_gate_b2 = self._thor_batch_scratch('_ae_gate_b2', (B * Sa, Da), B, fp16)
         self._ae_qkv_b2 = self._thor_batch_scratch('_ae_qkv_b2', (B * Sa, 2560), B, fp16)
-        self._ae_logits_b2 = self._thor_batch_scratch('_ae_logits_b2', (B * Sa * 8, total_keys_max), B, fp16)  # scratch for each sample
+        self._ae_logits_b2 = self._thor_batch_scratch(
+            '_ae_logits_b2', (B * Sa * 8, total_keys_max), B, fp16,
+            max_per_sample=Sa * 8 * tk_global, allow_shrink=buckets_active,
+        )
         self._ae_attn_b2 = self._thor_batch_scratch('_ae_attn_b2', (B * Sa * 8, 256), B, fp16)
         self._ae_fg_b2   = self._thor_batch_scratch('_ae_fg_b2', (B * Sa, 2 * Ha), B, fp16)
         self._ae_action_f32_b2 = torch.empty(B * Sa, 32, dtype=torch.float32, device='cuda')
@@ -1773,9 +1866,14 @@ class Pi05TorchFrontendThor:
         if fixed_shape:
             if prompt_len > self._state_prompt_fixed_max_len:
                 raise ValueError(f"prompt has at least {prompt_len} tokens, exceeding fixed capacity {self._state_prompt_fixed_max_len}")
-            # Pad to a stable graph shape, but mask the unused tail in
+            target_cap = (
+                self._select_prompt_bucket(prompt_len)
+                if getattr(self, "_prompt_buckets", None) is not None
+                else self._state_prompt_fixed_max_len
+            )
+            # Pad to a stable bucket graph shape, masking the unused tail in
             # attention; padding must not become meaningful language tokens.
-            Se = S_sig + self._state_prompt_fixed_max_len
+            Se = S_sig + target_cap
             if Se % 2 != 0:
                 Se += 1
             actual_lang = Se - S_sig
@@ -1803,6 +1901,29 @@ class Pi05TorchFrontendThor:
             if actual_lang > prompt_len:
                 embeds = torch.cat([embeds, embeds[-1:]], dim=0)
             valid_prefix = Se
+
+        _b1_cache = getattr(self, "_b1_bucket_cache", None)
+        _b1_key = (int(Se), int(getattr(self, "_rtc_active_prefix_len", 0)), bool(getattr(self, "_real_data_calibrated", False)))
+        if (_b1_cache is not None and _b1_key in _b1_cache
+                and not (self._S_lang == actual_lang and self.Se == Se and self._state_prompt_fixed_shape_active == fixed_shape)):
+            _hit = _b1_cache[_b1_key]
+            self.Se = int(Se)
+            self.total_keys = int(Se) + int(self.Sa)
+            self._S_lang = int(actual_lang)
+            self._state_prompt_fixed_shape_active = fixed_shape
+            self._attn = _hit["attn"]
+            self._siglip_graph = _hit["siglip_graph"]
+            self._enc_ae_graph = _hit["enc_ae_graph"]
+            self._lang_emb = _hit["lang_emb"]
+            self._sa_all = _hit["sa_all"]
+            self._sf_all = _hit["sf_all"]
+            self._fs_all = _hit["fs_all"]
+            if _hit.get("enc_calib_scales") is not None:
+                self._enc_calib_scales.copy_(_hit["enc_calib_scales"])
+            if _hit.get("ae_calib_scales") is not None:
+                self._ae_calib_scales.copy_(_hit["ae_calib_scales"])
+            if _hit.get("enc_alpha_host") is not None:
+                self._enc_alpha_host = list(_hit["enc_alpha_host"])
 
         if (self.graph_captured and self._lang_emb is not None
                 and self._S_lang == actual_lang and self.Se == Se
@@ -1983,6 +2104,19 @@ class Pi05TorchFrontendThor:
         self.graph_captured = True
         self.calibrated = True
         self._current_prompt = prompt_text
+        if getattr(self, "_b1_bucket_cache", None) is not None and fixed_shape:
+            self._b1_bucket_cache[_b1_key] = {
+                "attn": self._attn,
+                "siglip_graph": self._siglip_graph,
+                "enc_ae_graph": self._enc_ae_graph,
+                "lang_emb": self._lang_emb,
+                "sa_all": self._sa_all,
+                "sf_all": self._sf_all,
+                "fs_all": self._fs_all,
+                "enc_calib_scales": self._enc_calib_scales.detach().clone(),
+                "ae_calib_scales": self._ae_calib_scales.detach().clone(),
+                "enc_alpha_host": list(getattr(self, "_enc_alpha_host", [])),
+            }
         logger.info("set_prompt done: '%s' (%d tokens, Se=%d, mode=%s)",
                     prompt_text, prompt_len, Se,
                     "fixed" if fixed_shape else "exact")
@@ -3513,7 +3647,10 @@ class Pi05TorchFrontendThor:
         if max_S_lang % 2 != 0:
             max_S_lang += 1
         if fixed_batch:
-            max_S_lang = self._state_prompt_fixed_max_len
+            if getattr(self, "_prompt_buckets", None) is not None:
+                max_S_lang = self._select_prompt_bucket(max_S_lang)
+            else:
+                max_S_lang = self._state_prompt_fixed_max_len
         Se_max = S_sig + max_S_lang
         batch_S_lang = Se_max - S_sig
 
@@ -3594,9 +3731,10 @@ class Pi05TorchFrontendThor:
             restored_from_graph_bank = self._restore_batch_graph_bank_entry(
                 B, Se_max)
 
+        buckets_active = getattr(self, "_prompt_buckets", None) is not None
         force_realloc = (
             self._enc_x_b2 is None or
-            self._enc_x_b2.shape[0] < B * Se_max or
+            (self._enc_x_b2.shape[0] != B * Se_max if buckets_active else self._enc_x_b2.shape[0] < B * Se_max) or
             self._lang_emb_b2 is None or
             self._lang_emb_b2.shape[0] < B or
             self._lang_emb_b2.shape[1] < batch_S_lang
