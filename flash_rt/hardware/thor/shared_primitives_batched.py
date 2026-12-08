@@ -182,12 +182,11 @@ def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
         fvk, 'attention_pv_gemm_fp16_strided_batched', None)
     gateup_gemm = fvk.cutlass_fp8_sq if B >= 2 else fvk.cutlass_fp8_t1
     down_gemm = _select_encoder_down_gemm(fvk, B)
-    use_lt_down = (
-        B >= 3 and 'w_scales' in weights
-        and os.environ.get("FLASHRT_THOR_BATCH_ENCODER_DOWN_TACTIC", "").strip().lower()
-        == "cublaslt"
-    )
-
+    # NOTE(negative-path removal): the former
+    # FLASHRT_THOR_BATCH_ENCODER_DOWN_TACTIC=cublaslt route was measured
+    # non-bitwise-identical on Thor1 (gripper max_abs_diff=1.946) and is
+    # intentionally removed. Unknown tactic values now fall back to the
+    # validated CUTLASS routes selected in _select_encoder_down_gemm.
     ffn_m_tile = _select_encoder_ffn_m_tile(B, Se)
     # Split Down only when the row volume amortizes the extra GEMM launches.
     # With 4+ outer tiles, require the full 1536-row tile; otherwise the
@@ -379,13 +378,7 @@ def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
                         alpha_host[l * 4 + 2], 0.0, stream)
                     fvk.gate_geglu_merged_fp8_fp16(
                         gate_tile, hid_fp8_tile, tile_M, H, as_d, stream)
-                    if use_lt_down:
-                        fvk.fp8_gemm_descale_fp16(
-                            hid_fp8_tile, weights['down_w'][l], x_tile,
-                            tile_M, D, H, as_d,
-                            weights['w_scales'] + (l * 4 + 3) * 4,
-                            stream, beta=1.0, weight_nk=True)
-                    elif split_down:
+                    if split_down:
                         for down_start in range(0, tile_M, 1024):
                             down_rows = min(1024, tile_M - down_start)
                             fvk.cutlass_fp8_wide(
@@ -404,16 +397,10 @@ def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
                     alpha_host[l * 4 + 2], 0.0, stream)
                 fvk.gate_geglu_merged_fp8_fp16(
                     gate, hid_fp8, BSe, H, as_d, stream)
-                if use_lt_down:
-                    fvk.fp8_gemm_descale_fp16(
-                        hid_fp8, weights['down_w'][l], x, BSe, D, H,
-                        as_d, weights['w_scales'] + (l * 4 + 3) * 4,
-                        stream, beta=1.0, weight_nk=True)
-                else:
-                    down_gemm(
-                        hid_fp8, weights['down_w'][l], x,
-                        BSe, D, H,
-                        alpha_host[l * 4 + 3], 1.0, stream)
+                down_gemm(
+                    hid_fp8, weights['down_w'][l], x,
+                    BSe, D, H,
+                    alpha_host[l * 4 + 3], 1.0, stream)
 
             # Residual is already fused into the Down GEMM output.
 
