@@ -56,28 +56,36 @@ def _select_encoder_down_gemm(fvk, B: int):
 
 
 def _select_encoder_ffn_m_tile(B: int, Se: int) -> int:
-    """Choose an FFN row tile from total work, not a batch-size lookup.
+    """Choose an FFN row tile from total work M = B*Se, shape-agnostic.
 
-    For Se=672, keep the measured 256-row alignment and 1536-row cap.
-    Divide total rows into the fewest tiles allowed by that cap, then choose
-    the smallest aligned tile that still covers that tile count.
+    Row tiling is enabled whenever the total row volume reaches
+    M_TILE_MIN_ROWS.  M is divided into the fewest tiles allowed by the
+    measured 1536-row cap, then the smallest 256-row-aligned tile covering
+    that tile count is selected.  There is no prompt-length whitelist: the
+    same rule applies to every (B, Se) captured by the static graph bank.
+
+    For the previously whitelisted default prompt capacity the computed tile
+    is identical for every B; for the legacy short-vision capacity B=4 is
+    identical and B>4 now follows the general rule.  Intermediate prompt
+    buckets (previously untileable) now get a tile from the same rule.
     """
+    M_TILE_MIN_ROWS = 2048
+    MAX_TILE_ROWS = 1536
+    ROW_ALIGNMENT = 256
+
     raw = os.environ.get("FLASHRT_THOR_BATCH_ENCODER_FFN_M_TILE", "0").strip().lower()
-    if raw == "auto":
-        if Se == 672 and B >= 4:
-            total_rows = B * Se
-            max_tile_rows = 1536
-            row_alignment = 256
-            tile_count = (total_rows + max_tile_rows - 1) // max_tile_rows
-            tile_rows = (
-                (total_rows + tile_count * row_alignment - 1)
-                // (tile_count * row_alignment)
-            ) * row_alignment
-            return min(max_tile_rows, tile_rows)
-        if Se == 526 and B >= 4:
-            return 1280
+    if raw != "auto":
+        return int(raw or "0")
+
+    total_rows = B * Se
+    if total_rows < M_TILE_MIN_ROWS:
         return 0
-    return int(raw or "0")
+    tile_count = (total_rows + MAX_TILE_ROWS - 1) // MAX_TILE_ROWS
+    tile_rows = (
+        (total_rows + tile_count * ROW_ALIGNMENT - 1)
+        // (tile_count * ROW_ALIGNMENT)
+    ) * ROW_ALIGNMENT
+    return min(MAX_TILE_ROWS, tile_rows)
 
 
 def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
@@ -189,13 +197,14 @@ def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
     # validated CUTLASS routes selected in _select_encoder_down_gemm.
     ffn_m_tile = _select_encoder_ffn_m_tile(B, Se)
     # Split Down only when the row volume amortizes the extra GEMM launches.
-    # With 4+ outer tiles, require the full 1536-row tile; otherwise the
-    # additional small Down calls erase the gain on this Thor1 shape.
+    # The trigger is expressed purely in terms of M = B*Se and the chosen
+    # tile; D/H below are the Down-GEMM N/K architecture constants, not a
+    # prompt-length whitelist.  No length whitelist remains.
     ffn_tile_count = (
         (B * Se + ffn_m_tile - 1) // ffn_m_tile if ffn_m_tile > 0 else 0
     )
     split_down = (
-        fixed_shape and Se == 672 and D == 2048 and H == 16384
+        fixed_shape and D == 2048 and H == 16384
         and ffn_m_tile > 0 and B * Se >= 2 * ffn_m_tile
         and (ffn_tile_count <= 3 or ffn_m_tile >= 1536)
         and os.environ.get("FLASHRT_THOR_BATCH_ENCODER_FFN_M_TILE", "0").strip().lower() == "auto"
@@ -364,7 +373,7 @@ def encoder_forward_b2(gemm, fvk, bufs, weights, dims, stream=0, *,
             fvk.rms_norm_fp8_noweight_fp16(x, x_fp8, BSe, D, as_gu, stream)
 
             # ── 8. Gate+Up merged GEMM (M=B*Se) ──
-            if B >= 4 and 0 < ffn_m_tile < BSe:
+            if 0 < ffn_m_tile < BSe:
                 for row_start in range(0, BSe, ffn_m_tile):
                     tile_M = min(ffn_m_tile, BSe - row_start)
                     x_fp8_tile = x_fp8 + row_start * D
