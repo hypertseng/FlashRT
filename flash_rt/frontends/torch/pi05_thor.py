@@ -1163,6 +1163,30 @@ class Pi05TorchFrontendThor:
             and not self._batch_graph_bank_entry_ready()
         ):
             return
+        prior_entry = self._batch_graph_bank.get(key)
+        same_graphs = (
+            self._batch_graph_bank_entry_ready()
+            and prior_entry is not None
+            and prior_entry.get("_enc_ae_graph_b2") is self._enc_ae_graph_b2
+            and prior_entry.get("_siglip_batched_graph") is self._siglip_batched_graph
+        )
+        calibration_snapshot = (
+            prior_entry.get("_calibration_snapshot") if same_graphs else None
+        )
+        if calibration_snapshot is None and self._batch_graph_bank_entry_ready():
+            enc_scales = getattr(self, "_enc_calib_scales", None)
+            ae_scales = getattr(self, "_ae_calib_scales", None)
+            if enc_scales is not None and ae_scales is not None:
+                calibration_snapshot = {
+                    # Keep the tensors whose addresses were captured by the graph,
+                    # plus value snapshots because other prompt buckets can update
+                    # these tensors before this graph is replayed again.
+                    "enc_tensor": enc_scales,
+                    "enc_values": enc_scales.detach().clone(),
+                    "ae_tensor": ae_scales,
+                    "ae_values": ae_scales.detach().clone(),
+                    "enc_alpha_host": list(getattr(self, "_enc_alpha_host", [])),
+                }
         entry = {name: getattr(self, name, None)
                  for name in self._BATCH_GRAPH_BANK_ATTRS}
         entry.update({
@@ -1170,6 +1194,7 @@ class Pi05TorchFrontendThor:
             "Se": int(self.Se),
             "total_keys": int(self.total_keys),
             "batched": bool(self._batched),
+            "_calibration_snapshot": calibration_snapshot,
         })
         self._batch_graph_bank[key] = entry
         if self._batch_graph_bank_entry_ready():
@@ -1189,6 +1214,13 @@ class Pi05TorchFrontendThor:
             return False
         for name in self._BATCH_GRAPH_BANK_ATTRS:
             setattr(self, name, entry.get(name))
+        calibration_snapshot = entry.get("_calibration_snapshot")
+        if calibration_snapshot is not None:
+            self._enc_calib_scales = calibration_snapshot["enc_tensor"]
+            self._enc_calib_scales.copy_(calibration_snapshot["enc_values"])
+            self._ae_calib_scales = calibration_snapshot["ae_tensor"]
+            self._ae_calib_scales.copy_(calibration_snapshot["ae_values"])
+            self._enc_alpha_host = list(calibration_snapshot["enc_alpha_host"])
         self.B = int(entry["B"])
         self.Se = int(entry["Se"])
         self.total_keys = int(entry["total_keys"])
@@ -1905,7 +1937,9 @@ class Pi05TorchFrontendThor:
         _b1_cache = getattr(self, "_b1_bucket_cache", None)
         _b1_key = (int(Se), int(getattr(self, "_rtc_active_prefix_len", 0)), bool(getattr(self, "_real_data_calibrated", False)))
         if (_b1_cache is not None and _b1_key in _b1_cache
-                and not (self._S_lang == actual_lang and self.Se == Se and self._state_prompt_fixed_shape_active == fixed_shape)):
+                and (self._enc_ae_graph is not _b1_cache[_b1_key]["enc_ae_graph"]
+                     or not (self._S_lang == actual_lang and self.Se == Se
+                             and self._state_prompt_fixed_shape_active == fixed_shape))):
             _hit = _b1_cache[_b1_key]
             self.Se = int(Se)
             self.total_keys = int(Se) + int(self.Sa)
@@ -1926,6 +1960,7 @@ class Pi05TorchFrontendThor:
                 self._enc_alpha_host = list(_hit["enc_alpha_host"])
 
         if (self.graph_captured and self._lang_emb is not None
+                and self._lang_emb.shape[0] == actual_lang
                 and self._S_lang == actual_lang and self.Se == Se
                 and self._state_prompt_fixed_shape_active == fixed_shape):
             self._lang_emb.copy_(embeds)
